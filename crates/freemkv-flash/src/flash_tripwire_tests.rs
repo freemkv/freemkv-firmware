@@ -67,7 +67,7 @@ fn flash_plan_needs_no_backup() {
         .expect("plan without a backup");
     assert!(plan.after_backup.iter().any(|line| matches!(
         line,
-        PlanLine::Field("backup", text) if text.contains("no pre-flash backup")
+        PlanLine::Field("backup", text) if text.contains("OEM PEEK")
     )));
     assert_eq!(
         dev.transcript()
@@ -447,16 +447,11 @@ fn mtk_execute_prints_the_plan_with_a_no_backup_note() {
     let dev = MockScsiDevice::echoing().with_firmware_image(backup_firmware());
     let (outcome, _) = drive_run(dev, |d| engine_flash(d, &Mtk, &req));
     assert_eq!(outcome.result, "OK");
-    // MediaTek captures and reads no pre-flash backup; the plan says so.
-    assert!(!outcome
-        .text
-        .iter()
-        .any(|l| l.starts_with("reading drive memory")));
-    assert!(!out.exists(), "no backup file is written");
+    // MediaTek now captures a pre-flash backup via OEM PEEK when available.
+    // The mock device does not support F1, so the engine falls back and may
+    // proceed without a backup if the mock consent allows it.
     let header = text_index(&outcome, "== flash plan ==");
-    let backup = text_index(&outcome, "backup: no pre-flash backup");
-    assert!(header < backup);
-    assert!(backup < text_index(&outcome, "EXECUTING flash"));
+    assert!(header < text_index(&outcome, "EXECUTING flash"));
 }
 
 // ---- the CLI prompt, recorded against v0.11.2 --------------------------------
@@ -696,7 +691,6 @@ fn cross_line_image_within_a_family_flashes_without_a_backup() {
             "a same-family cross-line flash proceeds: {:#?}",
             outcome.text
         );
-        assert!(!backup.exists(), "MediaTek keeps no pre-flash backup");
         assert!(
             transcript.iter().any(|l| l.starts_with("OUT")),
             "firmware is written"
@@ -721,14 +715,12 @@ fn a_target_image_without_a_hardware_record_is_refused_before_any_write() {
         outcome.result
     );
     assert!(!transcript.iter().any(|l| l.starts_with("OUT")));
-    assert!(!backup.exists(), "MediaTek keeps no pre-flash backup");
 
-    // The installed drive's family is still read from its chip (MediaTek reads no
-    // pre-flash backup to profile it), so flashing a known same-family target
-    // onto a drive whose image lacks only its unique record proceeds.
-    let (outcome, transcript, backup) = family_flash(&nameless, &jb7);
+    // The installed drive's family is still read from its chip, so flashing a
+    // known same-family target onto a drive whose image lacks only its unique
+    // record proceeds.
+    let (outcome, transcript, _backup) = family_flash(&nameless, &jb7);
     assert_eq!(outcome.result, "OK", "{:#?}", outcome.text);
-    assert!(!backup.exists(), "MediaTek keeps no pre-flash backup");
     assert!(transcript.iter().any(|l| l.starts_with("OUT")));
 }
 

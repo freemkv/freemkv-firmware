@@ -1076,18 +1076,25 @@ impl BackupFacet for Mtk {
     }
 }
 
-/// Capture raw bytes through the read path the installed firmware exposes.
+/// Capture raw bytes through the best read path the installed firmware exposes.
+///
+/// Priority: (1) freemkv DumpAll if already unlocked, (2) OEM PEEK (`F1 02`)
+/// which reads every byte of flash with no address filtering, (3) the
+/// restricted READ BUFFER mode-6 sweep (partial — code regions are blocked).
 fn capture_raw(dev: &mut dyn ScsiDevice) -> Result<(crate::backends::mtk::probe::FullImage, bool)> {
-    crate::output::guidance("ui.mtk_read_limits");
     if fwdump::is_freemkv(dev) {
         crate::diagnostics::record("MTK capture: drive runs freemkv firmware; reading via DumpAll");
-        fwdump::capture_full_image(dev)
+        return fwdump::capture_full_image(dev)
             .map(|image| (image, false))
-            .context("reading the drive's firmware via the freemkv dump command")
-    } else {
-        crate::backends::mtk::probe::read_full_image_with_restriction(dev)
-            .context("reading the drive's firmware")
+            .context("reading the drive's firmware via the freemkv dump command");
     }
+    if let Some(image) = crate::backends::mtk::probe::read_full_image_via_peek(dev) {
+        crate::diagnostics::record("MTK capture: full image read via OEM PEEK");
+        return Ok((image, false));
+    }
+    crate::output::guidance("ui.mtk_read_limits");
+    crate::backends::mtk::probe::read_full_image_with_restriction(dev)
+        .context("reading the drive's firmware")
 }
 
 impl DumpFacet for Mtk {

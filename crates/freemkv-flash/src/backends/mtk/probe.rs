@@ -297,6 +297,58 @@ pub fn read_raw(
     Ok(())
 }
 
+/// Try a single OEM PEEK at `address`; returns 4 raw bytes in memory order,
+/// or `None` if the drive rejected the command.
+fn try_peek(dev: &mut dyn ScsiDevice, address: u32) -> Option<[u8; 4]> {
+    let cdb = cdb::oem_peek(address);
+    match dev.command_in(&cdb, cdb::OEM_PEEK_LEN) {
+        Ok(v) if v.len() == cdb::OEM_PEEK_LEN => {
+            let mut bytes = [v[0], v[1], v[2], v[3]];
+            bytes.reverse();
+            Some(bytes)
+        }
+        _ => None,
+    }
+}
+
+/// Read the full 2 MiB firmware image via OEM PEEK (`F1 02`), 4 bytes per
+/// command.  Returns the complete image with no gaps — PEEK has no address
+/// filtering, so every byte of flash is readable.
+///
+/// Returns `None` if the drive does not support OEM PEEK (the probe read at
+/// the banner offset fails), letting the caller fall back to the restricted
+/// `read_full_image_with_restriction` path.
+pub(crate) fn read_full_image_via_peek(dev: &mut dyn ScsiDevice) -> Option<FullImage> {
+    let probe = try_peek(dev, BANNER_OFF)?;
+    if &probe[..FLASH_SIG.len()] != FLASH_SIG {
+        return None;
+    }
+    crate::diagnostics::record("MTK backup: OEM PEEK (F1 02) confirmed; reading full image");
+    let mut image = vec![0u8; IMAGE_SIZE];
+    image[BANNER_OFF as usize..BANNER_OFF as usize + 4].copy_from_slice(&probe);
+    let mut progress =
+        crate::style::Progress::new("reading drive firmware via OEM PEEK", IMAGE_SIZE);
+    let mut off = 0u32;
+    while (off as usize) < IMAGE_SIZE {
+        if off != BANNER_OFF {
+            let bytes = try_peek(dev, off)?;
+            image[off as usize..off as usize + 4].copy_from_slice(&bytes);
+        }
+        off += 4;
+        if off as usize % 0x4000 == 0 {
+            progress.set(off as usize);
+            crate::output::publish(crate::output::Event::Phase {
+                phase: "reading",
+                component: "filter.firmware",
+                done: Some(off as usize),
+                total: Some(IMAGE_SIZE),
+            });
+        }
+    }
+    progress.finish();
+    Some((image, IMAGE_SIZE, Vec::new()))
+}
+
 /// Build a full `(mode × buffer-id × offset)` map of the READ BUFFER surface,
 /// using the sense-clean transport (auto-drains sense, so one failed read does
 /// not cascade). Issues only `READ BUFFER` (`0x3C`). Two parts:

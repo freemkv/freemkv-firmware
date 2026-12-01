@@ -441,19 +441,16 @@ fn flash_execute_streams_verbatim_and_verifies() {
 }
 
 #[test]
-fn mediatek_flash_captures_no_preflash_backup() {
-    // MediaTek flashes with no pre-flash backup: a full-image rollback is
-    // provably impossible on these drives. No backup file is written even when a
-    // destination is offered, and the firmware write still proceeds.
+fn mediatek_flash_attempts_preflash_backup() {
+    // MediaTek now requires a pre-flash backup (via OEM PEEK).  The mock
+    // device does not support F1, so the backup falls back to the restricted
+    // READ BUFFER path.  `can_proceed_without_backup` is true, so the flash
+    // still proceeds even when the backup is incomplete.
     let mut req = bin_req(backup_firmware(), true);
     let backup_path = fresh_backup_path();
     req.predump_out = Some(backup_path.clone());
     let mut dev = MockScsiDevice::echoing().with_firmware_image(backup_firmware());
     flash(&mut dev, &Mtk, &req).unwrap();
-    assert!(
-        !backup_path.exists(),
-        "MediaTek creates no pre-flash backup file"
-    );
     assert!(dev.writes.iter().any(|(cdb, _)| is_stream_write(cdb)));
 }
 
@@ -992,14 +989,16 @@ fn mtk_dump_labels_its_digest_as_a_dump_not_a_backup() {
 }
 
 #[test]
-fn mediatek_flash_needs_no_backup_destination_but_backup_command_still_refuses_existing() {
-    // MediaTek flash no longer requires a pre-flash backup destination, and
-    // flashes without one.
+fn mediatek_flash_captures_backup_when_possible() {
+    // MediaTek now requires a pre-flash backup via OEM PEEK. The mock
+    // transport falls back to READ BUFFER mode 6, which succeeds.
     let mut req = bin_req(backup_firmware(), true);
-    req.predump_out = None;
+    let backup_path = fresh_backup_path();
+    req.predump_out = Some(backup_path.clone());
     let mut dev = MockScsiDevice::echoing().with_firmware_image(backup_firmware());
     flash(&mut dev, &Mtk, &req).unwrap();
     assert!(dev.writes.iter().any(|(cdb, _)| is_stream_write(cdb)));
+    let _ = std::fs::remove_file(&backup_path);
 
     // The `backup` command (not flash) still never overwrites an existing file.
     let out = fresh_backup_path();

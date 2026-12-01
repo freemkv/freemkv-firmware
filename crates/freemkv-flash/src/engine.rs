@@ -558,9 +558,7 @@ pub fn flash(
             )
         })?;
     let saved = if !facet.requires_preflash_backup() {
-        crate::diagnostics::record(
-            "MediaTek flash: no pre-flash backup (a full-image rollback is not supported by the drive)",
-        );
+        crate::diagnostics::record("flash: backend does not require a pre-flash backup");
         None
     } else if skip_preflash_backup() {
         crate::diagnostics::record(
@@ -578,7 +576,7 @@ pub fn flash(
     let backup_line = match &saved {
         Some(s) => s.summary().to_string(),
         None if !facet.requires_preflash_backup() => {
-            "no pre-flash backup (MediaTek backup is not supported by the drive)".to_string()
+            "no pre-flash backup (not required by this backend)".to_string()
         }
         None => crate::localization::english("confirm.no_backup"),
     };

@@ -1491,7 +1491,7 @@ fn golden_flash_execute() {
     let echoing = || MockScsiDevice::echoing().with_firmware_image(backup_firmware());
     let (outcome, transcript) = drive_run(echoing(), |d| engine_flash(d, &Mtk, &req));
     g.case(
-        "MTK execute: .bin, current-free (no pre-flash backup)",
+        "MTK execute: .bin, current-free (OEM PEEK backup)",
         &outcome,
         Some(&transcript),
     );

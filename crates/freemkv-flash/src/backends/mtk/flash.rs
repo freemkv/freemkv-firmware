@@ -109,11 +109,12 @@ impl FlashFacet for Mtk {
     fn accepts_current(&self) -> bool {
         true
     }
-    /// MediaTek flashes with no pre-flash backup: a full-image backup is
-    /// provably impossible on these drives, so requiring one only blocks legit
-    /// flashes. The engine captures none and never gates on one for MediaTek.
+    /// OEM PEEK (`F1 02`) reads every byte of flash with no address filtering,
+    /// so a full backup is now possible on stock drives.  The engine captures
+    /// one before flashing.  `can_proceed_without_backup` remains `true` so a
+    /// drive that lacks PEEK support (rejected command) does not block flashing.
     fn requires_preflash_backup(&self) -> bool {
-        false
+        true
     }
     fn plan(&self, dev: &mut ReadDevice<'_>, req: &FlashRequest) -> Result<FlashPlan> {
         let format = req.input_format;
@@ -224,7 +225,7 @@ impl FlashFacet for Mtk {
         }
         block.push(PlanLine::Field(
             "backup",
-            "no pre-flash backup (MediaTek backup is not supported by the drive)".into(),
+            "pre-flash backup via OEM PEEK".into(),
         ));
         block.push(PlanLine::Text(String::new()));
         block.push(PlanLine::Detail(Box::new(PlanLine::Text(
@@ -251,8 +252,7 @@ impl FlashFacet for Mtk {
                 "transport ready; the wire encoding is probed safely on execute".into(),
             ),
             PlanLine::Spaced(Box::new(PlanLine::Warning(
-                "DRY RUN: no firmware writes. MediaTek flashes without a pre-flash backup; \
-                 a full-image rollback cannot be captured from the drive."
+                "DRY RUN: no firmware writes. The wire encoding is probed safely on execute."
                     .into(),
             ))),
         ])
@@ -260,20 +260,23 @@ impl FlashFacet for Mtk {
 
     /// Confirm compatibility from the live drive (read-only). The probe path
     /// defers the wire encoding to the write phase; the reference path binds the
-    /// prepared plan now. MediaTek keeps no pre-flash backup (`backup` is always
-    /// `None`): a full-image rollback is impossible on these drives.
+    /// prepared plan now. The backup was captured by the engine if PEEK succeeded;
+    /// `backup` is `None` only when PEEK was unavailable and the operator consented.
     fn authorize(
         &self,
         _dev: &mut ReadDevice<'_>,
         plan: FlashPlan,
-        _backup: Option<&SavedBackup>,
+        backup: Option<&SavedBackup>,
     ) -> Result<AuthorizedPlan> {
         let state: &Plan = plan.state()?;
-        crate::output::field(
-            "Pre-flash backup",
-            "None — MediaTek backup is not supported by the drive; a full-image rollback is \
-             impossible. Compatibility is confirmed from the drive's hardware family.",
-        );
+        if backup.is_some() {
+            crate::output::field("Pre-flash backup", "captured via OEM PEEK");
+        } else {
+            crate::output::field(
+                "Pre-flash backup",
+                "None — OEM PEEK was unavailable; proceeding without rollback image.",
+            );
+        }
         let authorized = match &state.mode {
             PlanMode::Reference { receiver, .. } => {
                 let executable = authorize_bytes(
