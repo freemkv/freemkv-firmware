@@ -1,0 +1,4380 @@
+# yaml-language-server: $schema=https://modernci.dev/schema/ci.json
+# Imported from .github/workflows/ci.yml, .github/workflows/comment-guard.yml, .github/workflows/doc-links.yml, .github/workflows/identity-guard.yml, .github/workflows/leak-guard.yml, .github/workflows/linux-repos.yml, .github/workflows/profile.yml, .github/workflows/qa.yml, .github/workflows/release.yml by import-github-actions 0.0.0.
+# Would extend: pack/node, pack/python, pack/rust (check packs are not in the config yet; the flattened equivalent is below).
+# Scripts read GITHUB_* variables: needs env_compat: github.
+caches:
+  graph-cache:
+    key: ["bin/freemkv-crossflash", "stage/publish-manifest.json"]
+    paths: ["graph-cache"]
+checks:
+  # from .github/workflows/ci.yml:66 (job resolve-msrv)
+  resolve-msrv:
+    run: |-
+      set -e
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      python3 .github/scripts/test_scope.py
+      )
+      python3 - <<'PYCODE'
+      import json, os, subprocess
+      event = json.load(open(os.environ['GITHUB_EVENT_PATH']))
+      base = event.get('pull_request', {}).get('base', {}).get('sha') or event.get('before', '')
+      changed = True
+      if os.environ.get('GITHUB_EVENT_NAME') == 'pull_request' and base and set(base) != {'0'}:
+          result = subprocess.run(['git', 'diff', '--name-only', base, 'HEAD'], capture_output=True, text=True)
+          if result.returncode == 0:
+              changed = any(not path.startswith('.github/') or path == '.github/workflows/ci.yml' or path.startswith('.github/scripts/') for path in result.stdout.splitlines())
+      with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+          output.write('code_changed=' + str(changed).lower() + '\n')
+      PYCODE
+      echo "v=$(grep -m1 -E '^[[:space:]]*rust-version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')" >> "$GITHUB_OUTPUT"
+    required: false
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/ci.yml:115 (job changelog)
+  changelog:
+    run: |-
+      set -e
+      # Require a CHANGELOG entry for the crate version on main
+      set -euo pipefail
+      version=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+      if grep -qE "^## \[${version}\]" CHANGELOG.md; then
+        echo "CHANGELOG.md has an entry for ${version}."
+        exit 0
+      fi
+      msg="CHANGELOG.md has no '## [${version}]' entry"
+      if [ "${GITHUB_REF_NAME:-}" = "main" ] || [ "${GITHUB_BASE_REF:-}" = "main" ]; then
+        echo "::error::${msg} — main requires a changelog entry for the released version."
+        exit 1
+      fi
+      echo "::warning::${msg} (allowed on ${GITHUB_REF_NAME:-unknown}; required before it can reach main)."
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/ci.yml:140 (job locked)
+  locked:
+    run: |-
+      set -e
+      # Cargo.lock is up to date (--locked)
+      (
+      cd freemkv-firmware
+      cargo metadata --locked --format-version=1 >/dev/null
+      )
+    needs: ["resolve-msrv"]
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/ci.yml:156 (job lint)
+  # would extend: pack/rust (from dtolnay/rust-toolchain at line 165)
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 174)
+  lint:
+    run: |-
+      set -e
+      # Install GTK4 + libadwaita development headers
+      sudo apt-get update
+      sudo apt-get install --no-install-recommends -y libgtk-4-dev libadwaita-1-dev
+      (
+      cd freemkv-firmware
+      cargo fmt --all --check
+      )
+      # Validate workflow and promotion logic
+      (
+      cd freemkv-firmware
+      go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      "$(go env GOPATH)/bin/actionlint" -shellcheck=''
+      python3 .github/scripts/test_promote_qa.py
+      python3 .github/scripts/test_verify_dev.py
+      )
+      # Lint Rust targets
+      (
+      cd freemkv-firmware
+      cargo +stable clippy --all-targets --all-features -- -D warnings
+      )
+    tools:
+      "rust": "stable"
+    needs: ["resolve-msrv"]
+    required: false
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/ci.yml:199 (job test)
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 210)
+  test:
+    run: |-
+      set -e
+      # Install GTK4 + libadwaita development headers
+      sudo apt-get update
+      sudo apt-get install --no-install-recommends -y libgtk-4-dev libadwaita-1-dev
+      # Test pinned Pioneer Rust example KATs
+      (
+      cd freemkv-firmware
+      python3 .github/scripts/test_pioneer_dependency_examples.py
+      )
+      # cargo test --tests --examples
+      (
+      export PACKAGES='${{ needs.resolve-msrv.outputs.packages }}'
+      cd freemkv-firmware
+      cargo test --locked --tests --examples $PACKAGES 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
+      )
+      # Mandatory Pioneer settings Rust KATs (no skips)
+      (
+      cd freemkv-firmware
+      python3 .github/scripts/test_pioneer_settings_kats.py "$RUNNER_TEMP/cargo-test.log"
+      )
+    needs: ["resolve-msrv"]
+    required: false
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/ci.yml:242 (job deny)
+  # would extend: pack/rust (from dtolnay/rust-toolchain at line 248)
+  # NOT CONVERTED line 249: uses EmbarkStudios/cargo-deny-action@v2 (needs actions-compat)
+  deny:
+    run: "true"
+    tools:
+      "rust": "stable"
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/ci.yml:260 (job coverage)
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 277)
+  # NOT CONVERTED line 281: uses taiki-e/install-action@cargo-llvm-cov (needs actions-compat)
+  # NOT CONVERTED line 290: codecov/codecov-action (coverage upload; would be a compat step with required: false)
+  coverage:
+    run: |-
+      set -e
+      (
+      cd freemkv-firmware
+      cargo llvm-cov --workspace --exclude freemkv-flash-gui --exclude freemkv-fw-gui --lcov --output-path lcov.info
+      )
+    needs: ["resolve-msrv"]
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/doc-links.yml:15 (job doc-links)
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 34)
+  doc-links:
+    run: |-
+      set -e
+      # Install GTK4 + libadwaita development headers
+      sudo apt-get update
+      sudo apt-get install --no-install-recommends -y libgtk-4-dev libadwaita-1-dev
+      # Resolve toolchain from rust-version
+      v=$(grep -m1 -E '^[[:space:]]*rust-version[[:space:]]*=' freemkv-firmware/Cargo.toml | sed -E 's/.*"([0-9.]+)".*/\1/')
+      echo "v=${v:-stable}" >> "$GITHUB_OUTPUT"
+      # cargo doc (deny broken intra-doc links)
+      (
+      export RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links'
+      cd freemkv-firmware
+      rm -rf target/doc || true
+      cargo doc --no-deps --document-private-items --lib --bins
+      )
+    required: false
+  # from .github/workflows/linux-repos.yml:49 (job packaging-tests)
+  # would use: changes: [packaging/rpm/**, packaging/arch/**, .github/workflows/linux-repos.yml]
+  # would extend: pack/python (from actions/setup-python at line 53)
+  packaging-tests:
+    run: |-
+      set -e
+      python -m unittest discover -s packaging/rpm -p 'test_*.py' -v
+      python -m unittest discover -s packaging/arch -p 'test_*.py' -v
+    tools:
+      "python": "3.12"
+  # from .github/workflows/linux-repos.yml:59 (job debs)
+  # would use: changes: [packaging/rpm/**, packaging/arch/**, .github/workflows/linux-repos.yml]
+  # NOT CONVERTED line 68: download-artifact of an artifact no imported job uploads
+  debs:
+    run: |-
+      set -e
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+    needs: ["packaging-tests"]
+    timeout: 10800
+  # from .github/workflows/linux-repos.yml:148 (job rpm)
+  # would use: changes: [packaging/rpm/**, packaging/arch/**, .github/workflows/linux-repos.yml]
+  rpm:
+    run: |-
+      set -e
+      mci_net="mci-$$"
+      mci_docker_down() {
+        docker network rm "$mci_net" >/dev/null 2>&1 || true
+      }
+      trap mci_docker_down EXIT
+      mci_docker_ready() {
+        for _ in $(seq 1 120); do
+          s=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$1" 2>/dev/null)
+          case "$s" in healthy|running) return 0;; exited|dead|unhealthy) break;; esac
+          sleep 1
+        done
+        echo "service $1 is not ready ($s)" >&2; docker logs "$1" >&2 || true; return 1
+      }
+      docker network create "$mci_net" >/dev/null
+      mci_job="${TMPDIR:-/tmp}/mci-job-$$.sh"
+      cat > "$mci_job" <<'MCI_JOB_SCRIPT_EOF'
+      set -e
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      dnf -y -q install rpm-build rpm-sign zstd python3 gnupg2
+      python3 packaging/rpm/deb2rpm.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for r in out/*.rpm; do echo "== $r"; rpm -qp --info "$r" | sed -n '1,4p'; rpm -qp --requires "$r"; rpm -qpl "$r"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      rpmsign --addsign --define "_gpg_name $fpr" --define "_gpg_path $GNUPGHOME" \
+        --define '_gpg_sign_cmd_extra_args --pinentry-mode loopback' out/*.rpm
+      rpm --import out/freemkv.asc
+      res=$(rpm -K out/*.rpm)
+      echo "$res"
+      if grep -v ' signatures OK$' <<<"$res"; then echo "unsigned or bad signature"; exit 1; fi
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      want=$(rpm -qp --qf '%{VERSION}' out/freemkv-flash-x86_64.rpm)
+      for t in flash fw; do
+        dnf -y -q install "./out/freemkv-$t-x86_64.rpm"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        dnf -y -q install --allowerasing "./out/freemkv-$t-gui-x86_64.rpm"
+        if rpm -q "freemkv-$t"; then echo "freemkv-$t is still installed alongside freemkv-$t-gui"; exit 1; fi
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.rpm; do sha256sum "$f" > "$f.sha256"; done)
+      MCI_JOB_SCRIPT_EOF
+      docker run --rm --network host -v "$PWD":"$PWD" -w "$PWD" -v "$mci_job":/mci-job.sh:ro --entrypoint sh fedora:40 -e /mci-job.sh
+    needs: ["debs"]
+    required: false
+    runs_on:
+      labels: ["tool:docker"]
+  # from .github/workflows/linux-repos.yml:201 (job arch)
+  # would use: changes: [packaging/rpm/**, packaging/arch/**, .github/workflows/linux-repos.yml]
+  arch:
+    run: |-
+      set -e
+      mci_net="mci-$$"
+      mci_docker_down() {
+        docker network rm "$mci_net" >/dev/null 2>&1 || true
+      }
+      trap mci_docker_down EXIT
+      mci_docker_ready() {
+        for _ in $(seq 1 120); do
+          s=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$1" 2>/dev/null)
+          case "$s" in healthy|running) return 0;; exited|dead|unhealthy) break;; esac
+          sleep 1
+        done
+        echo "service $1 is not ready ($s)" >&2; docker logs "$1" >&2 || true; return 1
+      }
+      docker network create "$mci_net" >/dev/null
+      mci_job="${TMPDIR:-/tmp}/mci-job-$$.sh"
+      cat > "$mci_job" <<'MCI_JOB_SCRIPT_EOF'
+      set -e
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      pacman -Syu --noconfirm --needed base-devel python zstd
+      useradd --create-home builder
+      install -d -o builder out
+      chown -R builder debs
+      runuser -u builder -- python3 packaging/arch/deb2pkg.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for p in out/*.pkg.tar.zst; do echo "== $p"; pacman -Qip "$p"; pacman -Qlp "$p"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      for p in out/*.pkg.tar.zst; do
+        gpg --batch --pinentry-mode loopback --local-user "$fpr" --detach-sign --no-armor -o "$p.sig" "$p"
+        gpg --verify "$p.sig" "$p"
+      done
+      # The install test below trusts this key, as a user's pacman would.
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      if [ -f out/freemkv.asc ]; then
+        pacman-key --init
+        pacman-key --add out/freemkv.asc
+        pacman-key --lsign-key "$(gpg --with-colons --show-keys out/freemkv.asc | awk -F: '/^fpr/{print $10; exit}')"
+      fi
+      want=$(pacman -Qip out/freemkv-flash-x86_64.pkg.tar.zst | awk '/^Version/{sub(/-[0-9]+$/, "", $3); print $3}')
+      for t in flash fw; do
+        pacman -U --noconfirm "./out/freemkv-$t-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        pacman -R --noconfirm "freemkv-$t"
+        pacman -U --noconfirm "./out/freemkv-$t-gui-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.pkg.tar.zst; do sha256sum "$f" > "$f.sha256"; done)
+      MCI_JOB_SCRIPT_EOF
+      docker run --rm --network host -v "$PWD":"$PWD" -w "$PWD" -v "$mci_job":/mci-job.sh:ro --entrypoint sh archlinux:latest -e /mci-job.sh
+    needs: ["debs"]
+    required: false
+    runs_on:
+      labels: ["tool:docker"]
+  # from .github/workflows/linux-repos.yml:261 (job publish)
+  # would use: changes: [packaging/rpm/**, packaging/arch/**, .github/workflows/linux-repos.yml]
+  publish:
+    run: |-
+      set -e
+      # files of artifact `arch-package`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      pacman -Syu --noconfirm --needed base-devel python zstd
+      useradd --create-home builder
+      install -d -o builder out
+      chown -R builder debs
+      runuser -u builder -- python3 packaging/arch/deb2pkg.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for p in out/*.pkg.tar.zst; do echo "== $p"; pacman -Qip "$p"; pacman -Qlp "$p"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      for p in out/*.pkg.tar.zst; do
+        gpg --batch --pinentry-mode loopback --local-user "$fpr" --detach-sign --no-armor -o "$p.sig" "$p"
+        gpg --verify "$p.sig" "$p"
+      done
+      # The install test below trusts this key, as a user's pacman would.
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      if [ -f out/freemkv.asc ]; then
+        pacman-key --init
+        pacman-key --add out/freemkv.asc
+        pacman-key --lsign-key "$(gpg --with-colons --show-keys out/freemkv.asc | awk -F: '/^fpr/{print $10; exit}')"
+      fi
+      want=$(pacman -Qip out/freemkv-flash-x86_64.pkg.tar.zst | awk '/^Version/{sub(/-[0-9]+$/, "", $3); print $3}')
+      for t in flash fw; do
+        pacman -U --noconfirm "./out/freemkv-$t-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        pacman -R --noconfirm "freemkv-$t"
+        pacman -U --noconfirm "./out/freemkv-$t-gui-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.pkg.tar.zst; do sha256sum "$f" > "$f.sha256"; done)
+      )
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # files of artifact `rpm-package`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      dnf -y -q install rpm-build rpm-sign zstd python3 gnupg2
+      python3 packaging/rpm/deb2rpm.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for r in out/*.rpm; do echo "== $r"; rpm -qp --info "$r" | sed -n '1,4p'; rpm -qp --requires "$r"; rpm -qpl "$r"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      rpmsign --addsign --define "_gpg_name $fpr" --define "_gpg_path $GNUPGHOME" \
+        --define '_gpg_sign_cmd_extra_args --pinentry-mode loopback' out/*.rpm
+      rpm --import out/freemkv.asc
+      res=$(rpm -K out/*.rpm)
+      echo "$res"
+      if grep -v ' signatures OK$' <<<"$res"; then echo "unsigned or bad signature"; exit 1; fi
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      want=$(rpm -qp --qf '%{VERSION}' out/freemkv-flash-x86_64.rpm)
+      for t in flash fw; do
+        dnf -y -q install "./out/freemkv-$t-x86_64.rpm"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        dnf -y -q install --allowerasing "./out/freemkv-$t-gui-x86_64.rpm"
+        if rpm -q "freemkv-$t"; then echo "freemkv-$t is still installed alongside freemkv-$t-gui"; exit 1; fi
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.rpm; do sha256sum "$f" > "$f.sha256"; done)
+      )
+      # Attach the installed and validated packages to the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ needs.debs.outputs.tag }}'
+      set -euo pipefail
+      cd pkgs
+      for f in freemkv-*.rpm freemkv-*.pkg.tar.zst; do sha256sum "$f" > "$f.sha256"; done
+      ls -l
+      gh release upload "$TAG" freemkv-*.rpm freemkv-*.rpm.sha256 \
+        freemkv-*.pkg.tar.zst freemkv-*.pkg.tar.zst.sig freemkv-*.pkg.tar.zst.sha256 --clobber
+      )
+      # Refresh freemkv.org/rpm and /arch
+      (
+      export GH_TOKEN="${ORG_DISPATCH_TOKEN}"
+      gh api repos/freemkv/marketing/dispatches -f event_type=rpm-refresh
+      gh api repos/freemkv/marketing/dispatches -f event_type=arch-refresh
+      ) || true
+    needs: ["debs", "rpm", "arch"]
+    required: false
+  # from .github/workflows/release.yml:76 (job verify)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  verify:
+    run: "true"
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/release.yml:162 (job resolve-msrv)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  resolve-msrv-2:
+    run: "echo \"v=$(grep -m1 -E '^[[:space:]]*rust-version' Cargo.toml | sed -E 's/.*\"([^\"]+)\".*/\\1/')\" >> \"$GITHUB_OUTPUT\""
+    required: false
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/release.yml:175 (job build, arch=x86_64 archive=tar.gz binext= gui=false os=ubuntu-latest osname=linux target=x86_64-unknown-linux-musl)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 229)
+  build-x86_64-tar.gz-false-ubuntu-latest-linux-x86_64-unknown:
+    run: |-
+      set -e
+      # Install musl tools
+      (
+      cd .
+      sudo apt-get update && sudo apt-get install -y musl-tools
+      )
+      # Install cross
+      (
+      cd .
+      set -euo pipefail
+      curl -fsSLo cross.tar.gz https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz
+      echo 'a486cefa6cb486971b97be321ea9dfc2e90c1979550295314a368f53fab6d588  cross.tar.gz' | sha256sum -c -
+      tar xzf cross.tar.gz cross
+      sudo mv cross /usr/local/bin/
+      var="CROSS_TARGET_$(echo 'x86_64-unknown-linux-musl' | tr '[:lower:]-' '[:upper:]_')_IMAGE"
+      echo "$var=${{ matrix.cross_image }}" >> "$GITHUB_ENV"
+      )
+      # Build the CLIs (release)
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target x86_64-unknown-linux-musl --bin freemkv-flash --bin freemkv-fw
+      )
+      # Build the CLIs (release, cross)
+      (
+      cd freemkv-firmware
+      cross build --release --locked --target x86_64-unknown-linux-musl --bin freemkv-flash --bin freemkv-fw
+      )
+      # Build the website route evaluator
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target x86_64-unknown-linux-musl --bin freemkv-crossflash
+      )
+      # Verify the Linux CLIs are static
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      for b in freemkv-flash freemkv-fw; do
+        bin="target/x86_64-unknown-linux-musl/release/$b"
+        if readelf -d "$bin" | grep -q NEEDED; then
+          readelf -d "$bin"; echo "::error::$bin is not static"; exit 1
+        fi
+      done
+      )
+      # Package
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      target='x86_64-unknown-linux-musl'
+      osname='linux'
+      arch='x86_64'
+      fmt='tar.gz'
+      ext=''
+      # workflow_dispatch from a branch has no version tag; label those runs
+      # so a manual test build still produces sensibly-named archives.
+      if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then ver="${GITHUB_REF_NAME}"; else ver="dev-${GITHUB_SHA::7}"; fi
+
+      sha() { # portable sha256 -> <file>.sha256
+        if [ "${RUNNER_OS}" = "macOS" ]; then shasum -a 256 "$1" > "$1.sha256";
+        else sha256sum "$1" > "$1.sha256"; fi
+      }
+
+      bins="freemkv-flash freemkv-fw"
+      if [ "false" = "true" ]; then bins="$bins freemkv-flash-gui freemkv-fw-gui"; fi
+
+      for bin in $bins; do
+        src="target/$target/release/$bin$ext"
+        if [ ! -f "$src" ]; then
+          echo "::warning::$src not found — skipping"
+          continue
+        fi
+        stable="$bin-$osname-$arch"          # e.g. freemkv-flash-linux-x86_64
+        versioned="$bin-$ver-$osname-$arch"
+        # Like freemkv, every GUI download carries its CLI too: a -gui
+        # archive holds <bin>-gui and <bin>.
+        staged=("$bin$ext")
+        case "$bin" in *-gui) staged+=("${bin%-gui}$ext") ;; esac
+        for f in "${staged[@]}"; do cp "target/$target/release/$f" "$f"; done
+        if [ "$fmt" = "zip" ]; then
+          # Git-bash on the Windows runner ships these; PATH may not, so be explicit.
+          7z a -tzip "$stable.$fmt" "${staged[@]}" >/dev/null
+          cp "$stable.$fmt" "$versioned.$fmt"
+        else
+          tar czf "$stable.$fmt" "${staged[@]}"
+          cp "$stable.$fmt" "$versioned.$fmt"
+        fi
+        sha "$stable.$fmt"
+        sha "$versioned.$fmt"
+        rm -f "${staged[@]}"
+        # The CLIs also ship as bare binaries, freemkv's cli-binaries
+        # naming: freemkv-flash-cli-x86_64-linux, ...-aarch64-macos,
+        # ...-x86_64-windows.exe.
+        case "$bin" in *-gui) ;; *)
+          bare="$bin-cli-$arch-$osname$ext"
+          cp "$src" "$bare"
+          sha "$bare" ;;
+        esac
+      done
+      )
+    needs: ["resolve-msrv-2"]
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/release.yml:175 (job build, arch=aarch64 archive=tar.gz binext= cross_image=ghcr.io/cross-rs/aarch64-unknown-linux-musl:0.2.5@sha256:702154f52b2d8091671aa2c84d5582d849f949977228c735ff8462f93cc0e1e4 gui=false os=ubuntu-latest osname=linux target=aarch64-unknown-linux-musl)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 229)
+  build-aarch64-tar.gz-ghcr.io-cross-rs-aarch64-unknown-linux:
+    run: |-
+      set -e
+      # Install cross
+      (
+      cd .
+      set -euo pipefail
+      curl -fsSLo cross.tar.gz https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz
+      echo 'a486cefa6cb486971b97be321ea9dfc2e90c1979550295314a368f53fab6d588  cross.tar.gz' | sha256sum -c -
+      tar xzf cross.tar.gz cross
+      sudo mv cross /usr/local/bin/
+      var="CROSS_TARGET_$(echo 'aarch64-unknown-linux-musl' | tr '[:lower:]-' '[:upper:]_')_IMAGE"
+      echo "$var=ghcr.io/cross-rs/aarch64-unknown-linux-musl:0.2.5@sha256:702154f52b2d8091671aa2c84d5582d849f949977228c735ff8462f93cc0e1e4" >> "$GITHUB_ENV"
+      )
+      # Build the CLIs (release, cross)
+      (
+      cd freemkv-firmware
+      cross build --release --locked --target aarch64-unknown-linux-musl --bin freemkv-flash --bin freemkv-fw
+      )
+      # Verify the Linux CLIs are static
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      for b in freemkv-flash freemkv-fw; do
+        bin="target/aarch64-unknown-linux-musl/release/$b"
+        if readelf -d "$bin" | grep -q NEEDED; then
+          readelf -d "$bin"; echo "::error::$bin is not static"; exit 1
+        fi
+      done
+      )
+      # Package
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      target='aarch64-unknown-linux-musl'
+      osname='linux'
+      arch='aarch64'
+      fmt='tar.gz'
+      ext=''
+      # workflow_dispatch from a branch has no version tag; label those runs
+      # so a manual test build still produces sensibly-named archives.
+      if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then ver="${GITHUB_REF_NAME}"; else ver="dev-${GITHUB_SHA::7}"; fi
+
+      sha() { # portable sha256 -> <file>.sha256
+        if [ "${RUNNER_OS}" = "macOS" ]; then shasum -a 256 "$1" > "$1.sha256";
+        else sha256sum "$1" > "$1.sha256"; fi
+      }
+
+      bins="freemkv-flash freemkv-fw"
+      if [ "false" = "true" ]; then bins="$bins freemkv-flash-gui freemkv-fw-gui"; fi
+
+      for bin in $bins; do
+        src="target/$target/release/$bin$ext"
+        if [ ! -f "$src" ]; then
+          echo "::warning::$src not found — skipping"
+          continue
+        fi
+        stable="$bin-$osname-$arch"          # e.g. freemkv-flash-linux-x86_64
+        versioned="$bin-$ver-$osname-$arch"
+        # Like freemkv, every GUI download carries its CLI too: a -gui
+        # archive holds <bin>-gui and <bin>.
+        staged=("$bin$ext")
+        case "$bin" in *-gui) staged+=("${bin%-gui}$ext") ;; esac
+        for f in "${staged[@]}"; do cp "target/$target/release/$f" "$f"; done
+        if [ "$fmt" = "zip" ]; then
+          # Git-bash on the Windows runner ships these; PATH may not, so be explicit.
+          7z a -tzip "$stable.$fmt" "${staged[@]}" >/dev/null
+          cp "$stable.$fmt" "$versioned.$fmt"
+        else
+          tar czf "$stable.$fmt" "${staged[@]}"
+          cp "$stable.$fmt" "$versioned.$fmt"
+        fi
+        sha "$stable.$fmt"
+        sha "$versioned.$fmt"
+        rm -f "${staged[@]}"
+        # The CLIs also ship as bare binaries, freemkv's cli-binaries
+        # naming: freemkv-flash-cli-x86_64-linux, ...-aarch64-macos,
+        # ...-x86_64-windows.exe.
+        case "$bin" in *-gui) ;; *)
+          bare="$bin-cli-$arch-$osname$ext"
+          cp "$src" "$bare"
+          sha "$bare" ;;
+        esac
+      done
+      )
+    needs: ["resolve-msrv-2"]
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/release.yml:175 (job build, arch=armv7 archive=tar.gz binext= cross_image=ghcr.io/cross-rs/armv7-unknown-linux-musleabihf:0.2.5@sha256:b4f481f30ceca34730a5723f717396d762d94f6eddd7e1cf7c7862d1377ff98c gui=false os=ubuntu-latest osname=linux target=armv7-unknown-linux-musleabihf)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 229)
+  build-armv7-tar.gz-ghcr.io-cross-rs-armv7-unknown-linux-musl:
+    run: |-
+      set -e
+      # Install cross
+      (
+      cd .
+      set -euo pipefail
+      curl -fsSLo cross.tar.gz https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz
+      echo 'a486cefa6cb486971b97be321ea9dfc2e90c1979550295314a368f53fab6d588  cross.tar.gz' | sha256sum -c -
+      tar xzf cross.tar.gz cross
+      sudo mv cross /usr/local/bin/
+      var="CROSS_TARGET_$(echo 'armv7-unknown-linux-musleabihf' | tr '[:lower:]-' '[:upper:]_')_IMAGE"
+      echo "$var=ghcr.io/cross-rs/armv7-unknown-linux-musleabihf:0.2.5@sha256:b4f481f30ceca34730a5723f717396d762d94f6eddd7e1cf7c7862d1377ff98c" >> "$GITHUB_ENV"
+      )
+      # Build the CLIs (release, cross)
+      (
+      cd freemkv-firmware
+      cross build --release --locked --target armv7-unknown-linux-musleabihf --bin freemkv-flash --bin freemkv-fw
+      )
+      # Verify the Linux CLIs are static
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      for b in freemkv-flash freemkv-fw; do
+        bin="target/armv7-unknown-linux-musleabihf/release/$b"
+        if readelf -d "$bin" | grep -q NEEDED; then
+          readelf -d "$bin"; echo "::error::$bin is not static"; exit 1
+        fi
+      done
+      )
+      # Package
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      target='armv7-unknown-linux-musleabihf'
+      osname='linux'
+      arch='armv7'
+      fmt='tar.gz'
+      ext=''
+      # workflow_dispatch from a branch has no version tag; label those runs
+      # so a manual test build still produces sensibly-named archives.
+      if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then ver="${GITHUB_REF_NAME}"; else ver="dev-${GITHUB_SHA::7}"; fi
+
+      sha() { # portable sha256 -> <file>.sha256
+        if [ "${RUNNER_OS}" = "macOS" ]; then shasum -a 256 "$1" > "$1.sha256";
+        else sha256sum "$1" > "$1.sha256"; fi
+      }
+
+      bins="freemkv-flash freemkv-fw"
+      if [ "false" = "true" ]; then bins="$bins freemkv-flash-gui freemkv-fw-gui"; fi
+
+      for bin in $bins; do
+        src="target/$target/release/$bin$ext"
+        if [ ! -f "$src" ]; then
+          echo "::warning::$src not found — skipping"
+          continue
+        fi
+        stable="$bin-$osname-$arch"          # e.g. freemkv-flash-linux-x86_64
+        versioned="$bin-$ver-$osname-$arch"
+        # Like freemkv, every GUI download carries its CLI too: a -gui
+        # archive holds <bin>-gui and <bin>.
+        staged=("$bin$ext")
+        case "$bin" in *-gui) staged+=("${bin%-gui}$ext") ;; esac
+        for f in "${staged[@]}"; do cp "target/$target/release/$f" "$f"; done
+        if [ "$fmt" = "zip" ]; then
+          # Git-bash on the Windows runner ships these; PATH may not, so be explicit.
+          7z a -tzip "$stable.$fmt" "${staged[@]}" >/dev/null
+          cp "$stable.$fmt" "$versioned.$fmt"
+        else
+          tar czf "$stable.$fmt" "${staged[@]}"
+          cp "$stable.$fmt" "$versioned.$fmt"
+        fi
+        sha "$stable.$fmt"
+        sha "$versioned.$fmt"
+        rm -f "${staged[@]}"
+        # The CLIs also ship as bare binaries, freemkv's cli-binaries
+        # naming: freemkv-flash-cli-x86_64-linux, ...-aarch64-macos,
+        # ...-x86_64-windows.exe.
+        case "$bin" in *-gui) ;; *)
+          bare="$bin-cli-$arch-$osname$ext"
+          cp "$src" "$bare"
+          sha "$bare" ;;
+        esac
+      done
+      )
+    needs: ["resolve-msrv-2"]
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/release.yml:420 (job build-macos, arch=x86_64 archive=tar.gz binext= cross_image= gui=true os=macos-latest osname=macos target=x86_64-apple-darwin)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 452)
+  build-macos-x86_64-tar.gz-true-macos-latest-macos-x86_64-app:
+    run: |-
+      set -e
+      # Build the CLIs (release)
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target x86_64-apple-darwin --bin freemkv-flash --bin freemkv-fw
+      )
+      # Build the GUIs (release)
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target x86_64-apple-darwin -p freemkv-flash-gui -p freemkv-fw-gui --features freemkv-flash-gui/native
+      )
+      # Bundle the macOS apps (.app in a .zip)
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      target='x86_64-apple-darwin'
+      arch='x86_64'
+      version=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+      for bin in freemkv-flash-gui freemkv-fw-gui; do
+        bash macos/bundle.sh "$bin" release "$target"
+        for key in CFBundleVersion CFBundleShortVersionString; do
+          actual=$(/usr/libexec/PlistBuddy -c "Print :$key" "target/$bin.app/Contents/Info.plist")
+          [ "$actual" = "$version" ] || { echo "::error::$bin $key is $actual, expected $version"; exit 1; }
+        done
+        zip="$bin-macos-$arch.zip"
+        ditto -c -k --keepParent "target/$bin.app" "$zip"
+        shasum -a 256 "$zip" > "$zip.sha256"
+      done
+      )
+      # Package
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      target='x86_64-apple-darwin'
+      osname='macos'
+      arch='x86_64'
+      fmt='tar.gz'
+      ext=''
+      # workflow_dispatch from a branch has no version tag; label those runs
+      # so a manual test build still produces sensibly-named archives.
+      if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then ver="${GITHUB_REF_NAME}"; else ver="dev-${GITHUB_SHA::7}"; fi
+
+      sha() { # portable sha256 -> <file>.sha256
+        if [ "${RUNNER_OS}" = "macOS" ]; then shasum -a 256 "$1" > "$1.sha256";
+        else sha256sum "$1" > "$1.sha256"; fi
+      }
+
+      bins="freemkv-flash freemkv-fw"
+      if [ "true" = "true" ]; then bins="$bins freemkv-flash-gui freemkv-fw-gui"; fi
+
+      for bin in $bins; do
+        src="target/$target/release/$bin$ext"
+        if [ ! -f "$src" ]; then
+          echo "::warning::$src not found — skipping"
+          continue
+        fi
+        stable="$bin-$osname-$arch"          # e.g. freemkv-flash-linux-x86_64
+        versioned="$bin-$ver-$osname-$arch"
+        # Like freemkv, every GUI download carries its CLI too: a -gui
+        # archive holds <bin>-gui and <bin>.
+        staged=("$bin$ext")
+        case "$bin" in *-gui) staged+=("${bin%-gui}$ext") ;; esac
+        for f in "${staged[@]}"; do cp "target/$target/release/$f" "$f"; done
+        if [ "$fmt" = "zip" ]; then
+          # Git-bash on the Windows runner ships these; PATH may not, so be explicit.
+          7z a -tzip "$stable.$fmt" "${staged[@]}" >/dev/null
+          cp "$stable.$fmt" "$versioned.$fmt"
+        else
+          tar czf "$stable.$fmt" "${staged[@]}"
+          cp "$stable.$fmt" "$versioned.$fmt"
+        fi
+        sha "$stable.$fmt"
+        sha "$versioned.$fmt"
+        rm -f "${staged[@]}"
+        # The CLIs also ship as bare binaries, freemkv's cli-binaries
+        # naming: freemkv-flash-cli-x86_64-linux, ...-aarch64-macos,
+        # ...-x86_64-windows.exe.
+        case "$bin" in *-gui) ;; *)
+          bare="$bin-cli-$arch-$osname$ext"
+          cp "$src" "$bare"
+          sha "$bare" ;;
+        esac
+      done
+      )
+    needs: ["resolve-msrv-2"]
+    env:
+      CARGO_TERM_COLOR: "always"
+    runs_on:
+      os: "macos"
+      arch: "aarch64"
+  # from .github/workflows/release.yml:420 (job build-macos, arch=aarch64 archive=tar.gz binext= cross_image= gui=true os=macos-latest osname=macos target=aarch64-apple-darwin)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 452)
+  build-macos-aarch64-tar.gz-true-macos-latest-macos-aarch64-a:
+    run: |-
+      set -e
+      # Build the CLIs (release)
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target aarch64-apple-darwin --bin freemkv-flash --bin freemkv-fw
+      )
+      # Build the GUIs (release)
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target aarch64-apple-darwin -p freemkv-flash-gui -p freemkv-fw-gui --features freemkv-flash-gui/native
+      )
+      # Bundle the macOS apps (.app in a .zip)
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      target='aarch64-apple-darwin'
+      arch='aarch64'
+      version=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+      for bin in freemkv-flash-gui freemkv-fw-gui; do
+        bash macos/bundle.sh "$bin" release "$target"
+        for key in CFBundleVersion CFBundleShortVersionString; do
+          actual=$(/usr/libexec/PlistBuddy -c "Print :$key" "target/$bin.app/Contents/Info.plist")
+          [ "$actual" = "$version" ] || { echo "::error::$bin $key is $actual, expected $version"; exit 1; }
+        done
+        zip="$bin-macos-$arch.zip"
+        ditto -c -k --keepParent "target/$bin.app" "$zip"
+        shasum -a 256 "$zip" > "$zip.sha256"
+      done
+      )
+      # Package
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      target='aarch64-apple-darwin'
+      osname='macos'
+      arch='aarch64'
+      fmt='tar.gz'
+      ext=''
+      # workflow_dispatch from a branch has no version tag; label those runs
+      # so a manual test build still produces sensibly-named archives.
+      if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then ver="${GITHUB_REF_NAME}"; else ver="dev-${GITHUB_SHA::7}"; fi
+
+      sha() { # portable sha256 -> <file>.sha256
+        if [ "${RUNNER_OS}" = "macOS" ]; then shasum -a 256 "$1" > "$1.sha256";
+        else sha256sum "$1" > "$1.sha256"; fi
+      }
+
+      bins="freemkv-flash freemkv-fw"
+      if [ "true" = "true" ]; then bins="$bins freemkv-flash-gui freemkv-fw-gui"; fi
+
+      for bin in $bins; do
+        src="target/$target/release/$bin$ext"
+        if [ ! -f "$src" ]; then
+          echo "::warning::$src not found — skipping"
+          continue
+        fi
+        stable="$bin-$osname-$arch"          # e.g. freemkv-flash-linux-x86_64
+        versioned="$bin-$ver-$osname-$arch"
+        # Like freemkv, every GUI download carries its CLI too: a -gui
+        # archive holds <bin>-gui and <bin>.
+        staged=("$bin$ext")
+        case "$bin" in *-gui) staged+=("${bin%-gui}$ext") ;; esac
+        for f in "${staged[@]}"; do cp "target/$target/release/$f" "$f"; done
+        if [ "$fmt" = "zip" ]; then
+          # Git-bash on the Windows runner ships these; PATH may not, so be explicit.
+          7z a -tzip "$stable.$fmt" "${staged[@]}" >/dev/null
+          cp "$stable.$fmt" "$versioned.$fmt"
+        else
+          tar czf "$stable.$fmt" "${staged[@]}"
+          cp "$stable.$fmt" "$versioned.$fmt"
+        fi
+        sha "$stable.$fmt"
+        sha "$versioned.$fmt"
+        rm -f "${staged[@]}"
+        # The CLIs also ship as bare binaries, freemkv's cli-binaries
+        # naming: freemkv-flash-cli-x86_64-linux, ...-aarch64-macos,
+        # ...-x86_64-windows.exe.
+        case "$bin" in *-gui) ;; *)
+          bare="$bin-cli-$arch-$osname$ext"
+          cp "$src" "$bare"
+          sha "$bare" ;;
+        esac
+      done
+      )
+    needs: ["resolve-msrv-2"]
+    env:
+      CARGO_TERM_COLOR: "always"
+    runs_on:
+      os: "macos"
+      arch: "aarch64"
+  # from .github/workflows/release.yml:492 (job linux-gui-build, deb=amd64 runner=ubuntu-24.04 target=x86_64-unknown-linux-gnu)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 516)
+  linux-gui-build-amd64-ubuntu-24.04-x86_64-unknown-linux-gnu:
+    run: |-
+      set -e
+      # Install GTK4 + libadwaita development headers
+      (
+      cd .
+      sudo apt-get update
+      sudo apt-get install --no-install-recommends -y libgtk-4-dev libadwaita-1-dev
+      )
+      # Build the GUIs (glibc, release)
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target x86_64-unknown-linux-gnu -p freemkv-flash-gui -p freemkv-fw-gui --features freemkv-flash-gui/native
+      )
+    needs: ["resolve-msrv-2"]
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/release.yml:492 (job linux-gui-build, deb=arm64 runner=ubuntu-24.04-arm target=aarch64-unknown-linux-gnu)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 516)
+  linux-gui-build-arm64-ubuntu-24.04-arm-aarch64-unknown-linux:
+    run: |-
+      set -e
+      # Install GTK4 + libadwaita development headers
+      (
+      cd .
+      sudo apt-get update
+      sudo apt-get install --no-install-recommends -y libgtk-4-dev libadwaita-1-dev
+      )
+      # Build the GUIs (glibc, release)
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target aarch64-unknown-linux-gnu -p freemkv-flash-gui -p freemkv-fw-gui --features freemkv-flash-gui/native
+      )
+    needs: ["resolve-msrv-2"]
+    env:
+      CARGO_TERM_COLOR: "always"
+    runs_on:
+      os: "linux"
+      arch: "aarch64"
+  # from .github/workflows/release.yml:541 (job site-graph)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  # would extend: pack/node (from actions/setup-node at line 550)
+  site-graph:
+    run: |-
+      set -e
+      # files of artifact `freemkv-linux-x86_64`, rebuilt here by the steps that uploaded it
+      (
+      # Install musl tools
+      (
+      cd .
+      sudo apt-get update && sudo apt-get install -y musl-tools
+      )
+      # Install cross
+      (
+      cd .
+      set -euo pipefail
+      curl -fsSLo cross.tar.gz https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz
+      echo 'a486cefa6cb486971b97be321ea9dfc2e90c1979550295314a368f53fab6d588  cross.tar.gz' | sha256sum -c -
+      tar xzf cross.tar.gz cross
+      sudo mv cross /usr/local/bin/
+      var="CROSS_TARGET_$(echo 'x86_64-unknown-linux-musl' | tr '[:lower:]-' '[:upper:]_')_IMAGE"
+      echo "$var=${{ matrix.cross_image }}" >> "$GITHUB_ENV"
+      )
+      # Build the CLIs (release)
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target x86_64-unknown-linux-musl --bin freemkv-flash --bin freemkv-fw
+      )
+      # Build the CLIs (release, cross)
+      (
+      cd freemkv-firmware
+      cross build --release --locked --target x86_64-unknown-linux-musl --bin freemkv-flash --bin freemkv-fw
+      )
+      # Build the website route evaluator
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target x86_64-unknown-linux-musl --bin freemkv-crossflash
+      )
+      # Verify the Linux CLIs are static
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      for b in freemkv-flash freemkv-fw; do
+        bin="target/x86_64-unknown-linux-musl/release/$b"
+        if readelf -d "$bin" | grep -q NEEDED; then
+          readelf -d "$bin"; echo "::error::$bin is not static"; exit 1
+        fi
+      done
+      )
+      # Package
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      target='x86_64-unknown-linux-musl'
+      osname='linux'
+      arch='x86_64'
+      fmt='tar.gz'
+      ext=''
+      # workflow_dispatch from a branch has no version tag; label those runs
+      # so a manual test build still produces sensibly-named archives.
+      if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then ver="${GITHUB_REF_NAME}"; else ver="dev-${GITHUB_SHA::7}"; fi
+
+      sha() { # portable sha256 -> <file>.sha256
+        if [ "${RUNNER_OS}" = "macOS" ]; then shasum -a 256 "$1" > "$1.sha256";
+        else sha256sum "$1" > "$1.sha256"; fi
+      }
+
+      bins="freemkv-flash freemkv-fw"
+      if [ "false" = "true" ]; then bins="$bins freemkv-flash-gui freemkv-fw-gui"; fi
+
+      for bin in $bins; do
+        src="target/$target/release/$bin$ext"
+        if [ ! -f "$src" ]; then
+          echo "::warning::$src not found — skipping"
+          continue
+        fi
+        stable="$bin-$osname-$arch"          # e.g. freemkv-flash-linux-x86_64
+        versioned="$bin-$ver-$osname-$arch"
+        # Like freemkv, every GUI download carries its CLI too: a -gui
+        # archive holds <bin>-gui and <bin>.
+        staged=("$bin$ext")
+        case "$bin" in *-gui) staged+=("${bin%-gui}$ext") ;; esac
+        for f in "${staged[@]}"; do cp "target/$target/release/$f" "$f"; done
+        if [ "$fmt" = "zip" ]; then
+          # Git-bash on the Windows runner ships these; PATH may not, so be explicit.
+          7z a -tzip "$stable.$fmt" "${staged[@]}" >/dev/null
+          cp "$stable.$fmt" "$versioned.$fmt"
+        else
+          tar czf "$stable.$fmt" "${staged[@]}"
+          cp "$stable.$fmt" "$versioned.$fmt"
+        fi
+        sha "$stable.$fmt"
+        sha "$versioned.$fmt"
+        rm -f "${staged[@]}"
+        # The CLIs also ship as bare binaries, freemkv's cli-binaries
+        # naming: freemkv-flash-cli-x86_64-linux, ...-aarch64-macos,
+        # ...-x86_64-windows.exe.
+        case "$bin" in *-gui) ;; *)
+          bare="$bin-cli-$arch-$osname$ext"
+          cp "$src" "$bare"
+          sha "$bare" ;;
+        esac
+      done
+      )
+      )
+      # files of artifact `site-tools-linux-x86_64`, rebuilt here by the steps that uploaded it
+      (
+      # Install musl tools
+      (
+      cd .
+      sudo apt-get update && sudo apt-get install -y musl-tools
+      )
+      # Install cross
+      (
+      cd .
+      set -euo pipefail
+      curl -fsSLo cross.tar.gz https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz
+      echo 'a486cefa6cb486971b97be321ea9dfc2e90c1979550295314a368f53fab6d588  cross.tar.gz' | sha256sum -c -
+      tar xzf cross.tar.gz cross
+      sudo mv cross /usr/local/bin/
+      var="CROSS_TARGET_$(echo 'x86_64-unknown-linux-musl' | tr '[:lower:]-' '[:upper:]_')_IMAGE"
+      echo "$var=${{ matrix.cross_image }}" >> "$GITHUB_ENV"
+      )
+      # Build the CLIs (release)
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target x86_64-unknown-linux-musl --bin freemkv-flash --bin freemkv-fw
+      )
+      # Build the CLIs (release, cross)
+      (
+      cd freemkv-firmware
+      cross build --release --locked --target x86_64-unknown-linux-musl --bin freemkv-flash --bin freemkv-fw
+      )
+      # Build the website route evaluator
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target x86_64-unknown-linux-musl --bin freemkv-crossflash
+      )
+      )
+      # Download the published firmware stage
+      set -euo pipefail
+      mkdir -p stage
+      curl -fsSL -A freemkv-release https://freemkv.org/fw/latest.tar.gz | tar -xz -C stage
+      chmod +x bin/freemkv-fw-cli-x86_64-linux bin/freemkv-crossflash
+      # Compute the website data
+      node marketing/scripts/site-data.mjs --only "$PART" --stage "$PWD/stage" \
+        --fw "$PWD/bin/freemkv-fw-cli-x86_64-linux" \
+        --flash "$PWD/bin/freemkv-crossflash" \
+        --cache "$PWD/graph-cache/crossflash.json" \
+        --out "$PWD/site-data"
+    tools:
+      "node": "26"
+    needs: ["build-x86_64-tar.gz-false-ubuntu-latest-linux-x86_64-unknown", "build-aarch64-tar.gz-ghcr.io-cross-rs-aarch64-unknown-linux", "build-armv7-tar.gz-ghcr.io-cross-rs-armv7-unknown-linux-musl"]
+    env:
+      CARGO_TERM_COLOR: "always"
+      PART: "graph"
+    caches: ["graph-cache"]
+  # from .github/workflows/release.yml:597 (job site-capabilities)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  # would extend: pack/node (from actions/setup-node at line 603)
+  site-capabilities:
+    run: |-
+      set -e
+      # files of artifact `freemkv-linux-x86_64`, rebuilt here by the steps that uploaded it
+      (
+      # Install musl tools
+      (
+      cd .
+      sudo apt-get update && sudo apt-get install -y musl-tools
+      )
+      # Install cross
+      (
+      cd .
+      set -euo pipefail
+      curl -fsSLo cross.tar.gz https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz
+      echo 'a486cefa6cb486971b97be321ea9dfc2e90c1979550295314a368f53fab6d588  cross.tar.gz' | sha256sum -c -
+      tar xzf cross.tar.gz cross
+      sudo mv cross /usr/local/bin/
+      var="CROSS_TARGET_$(echo 'x86_64-unknown-linux-musl' | tr '[:lower:]-' '[:upper:]_')_IMAGE"
+      echo "$var=${{ matrix.cross_image }}" >> "$GITHUB_ENV"
+      )
+      # Build the CLIs (release)
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target x86_64-unknown-linux-musl --bin freemkv-flash --bin freemkv-fw
+      )
+      # Build the CLIs (release, cross)
+      (
+      cd freemkv-firmware
+      cross build --release --locked --target x86_64-unknown-linux-musl --bin freemkv-flash --bin freemkv-fw
+      )
+      # Build the website route evaluator
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target x86_64-unknown-linux-musl --bin freemkv-crossflash
+      )
+      # Verify the Linux CLIs are static
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      for b in freemkv-flash freemkv-fw; do
+        bin="target/x86_64-unknown-linux-musl/release/$b"
+        if readelf -d "$bin" | grep -q NEEDED; then
+          readelf -d "$bin"; echo "::error::$bin is not static"; exit 1
+        fi
+      done
+      )
+      # Package
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      target='x86_64-unknown-linux-musl'
+      osname='linux'
+      arch='x86_64'
+      fmt='tar.gz'
+      ext=''
+      # workflow_dispatch from a branch has no version tag; label those runs
+      # so a manual test build still produces sensibly-named archives.
+      if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then ver="${GITHUB_REF_NAME}"; else ver="dev-${GITHUB_SHA::7}"; fi
+
+      sha() { # portable sha256 -> <file>.sha256
+        if [ "${RUNNER_OS}" = "macOS" ]; then shasum -a 256 "$1" > "$1.sha256";
+        else sha256sum "$1" > "$1.sha256"; fi
+      }
+
+      bins="freemkv-flash freemkv-fw"
+      if [ "false" = "true" ]; then bins="$bins freemkv-flash-gui freemkv-fw-gui"; fi
+
+      for bin in $bins; do
+        src="target/$target/release/$bin$ext"
+        if [ ! -f "$src" ]; then
+          echo "::warning::$src not found — skipping"
+          continue
+        fi
+        stable="$bin-$osname-$arch"          # e.g. freemkv-flash-linux-x86_64
+        versioned="$bin-$ver-$osname-$arch"
+        # Like freemkv, every GUI download carries its CLI too: a -gui
+        # archive holds <bin>-gui and <bin>.
+        staged=("$bin$ext")
+        case "$bin" in *-gui) staged+=("${bin%-gui}$ext") ;; esac
+        for f in "${staged[@]}"; do cp "target/$target/release/$f" "$f"; done
+        if [ "$fmt" = "zip" ]; then
+          # Git-bash on the Windows runner ships these; PATH may not, so be explicit.
+          7z a -tzip "$stable.$fmt" "${staged[@]}" >/dev/null
+          cp "$stable.$fmt" "$versioned.$fmt"
+        else
+          tar czf "$stable.$fmt" "${staged[@]}"
+          cp "$stable.$fmt" "$versioned.$fmt"
+        fi
+        sha "$stable.$fmt"
+        sha "$versioned.$fmt"
+        rm -f "${staged[@]}"
+        # The CLIs also ship as bare binaries, freemkv's cli-binaries
+        # naming: freemkv-flash-cli-x86_64-linux, ...-aarch64-macos,
+        # ...-x86_64-windows.exe.
+        case "$bin" in *-gui) ;; *)
+          bare="$bin-cli-$arch-$osname$ext"
+          cp "$src" "$bare"
+          sha "$bare" ;;
+        esac
+      done
+      )
+      )
+      # files of artifact `site-tools-linux-x86_64`, rebuilt here by the steps that uploaded it
+      (
+      # Install musl tools
+      (
+      cd .
+      sudo apt-get update && sudo apt-get install -y musl-tools
+      )
+      # Install cross
+      (
+      cd .
+      set -euo pipefail
+      curl -fsSLo cross.tar.gz https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz
+      echo 'a486cefa6cb486971b97be321ea9dfc2e90c1979550295314a368f53fab6d588  cross.tar.gz' | sha256sum -c -
+      tar xzf cross.tar.gz cross
+      sudo mv cross /usr/local/bin/
+      var="CROSS_TARGET_$(echo 'x86_64-unknown-linux-musl' | tr '[:lower:]-' '[:upper:]_')_IMAGE"
+      echo "$var=${{ matrix.cross_image }}" >> "$GITHUB_ENV"
+      )
+      # Build the CLIs (release)
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target x86_64-unknown-linux-musl --bin freemkv-flash --bin freemkv-fw
+      )
+      # Build the CLIs (release, cross)
+      (
+      cd freemkv-firmware
+      cross build --release --locked --target x86_64-unknown-linux-musl --bin freemkv-flash --bin freemkv-fw
+      )
+      # Build the website route evaluator
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target x86_64-unknown-linux-musl --bin freemkv-crossflash
+      )
+      )
+      # Download the published firmware stage
+      set -euo pipefail
+      mkdir -p stage
+      curl -fsSL -A freemkv-release https://freemkv.org/fw/latest.tar.gz | tar -xz -C stage
+      chmod +x bin/freemkv-fw-cli-x86_64-linux bin/freemkv-crossflash
+      # Compute the website data
+      node marketing/scripts/site-data.mjs --only "$PART" --stage "$PWD/stage" \
+        --fw "$PWD/bin/freemkv-fw-cli-x86_64-linux" \
+        --flash "$PWD/bin/freemkv-crossflash" \
+        --cache "$PWD/graph-cache/crossflash.json" \
+        --out "$PWD/site-data"
+    tools:
+      "node": "26"
+    needs: ["build-x86_64-tar.gz-false-ubuntu-latest-linux-x86_64-unknown", "build-aarch64-tar.gz-ghcr.io-cross-rs-aarch64-unknown-linux", "build-armv7-tar.gz-ghcr.io-cross-rs-armv7-unknown-linux-musl"]
+    env:
+      CARGO_TERM_COLOR: "always"
+      PART: "capabilities"
+    caches: ["graph-cache"]
+  # from .github/workflows/release.yml:606 (job site-data)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  # NOT CONVERTED line 611: download-artifact of an artifact no imported job uploads
+  # NOT CONVERTED line 615: download-artifact of an artifact no imported job uploads
+  site-data:
+    run: |-
+      set -e
+      set -euo pipefail
+      for f in crossflash-links.json firmware-capabilities.json firmware-features.json firmware-index.json firmware-features-summary.md; do
+        test -s "site-data/$f"
+      done
+    needs: ["site-graph", "site-capabilities"]
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/release.yml:644 (job linux-packages, arch=x86_64 deb=amd64 linuxdeploy_sha256=c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d runner=ubuntu-24.04 target=x86_64-unknown-linux-gnu)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  linux-packages-x86_64-amd64-c20cd71e3a4e3b80c3483cef793cda3f:
+    run: |-
+      set -e
+      # Install build and package tools
+      (
+      cd .
+      set -euo pipefail
+      sudo apt-get update
+      sudo apt-get install -y build-essential pkg-config dpkg-dev lintian xvfb \
+        desktop-file-utils imagemagick libgtk-4-dev libadwaita-1-dev
+      # Pinned + hash-checked like freemkv's appimage.yml: they run in the release build.
+      # The gtk plugin sits beside linuxdeploy, where linuxdeploy looks for plugins.
+      ld=linuxdeploy-x86_64.AppImage
+      curl -fsSLo "$ld" "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/$ld"
+      curl -fsSLo linuxdeploy-plugin-gtk.sh https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/7a3fbc31a9e5075073ff8790f26effbac5f84453/linuxdeploy-plugin-gtk.sh
+      printf '%s  %s\n' \
+        "c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d" "$ld" \
+        b0f4cbc684a0103a9651f0955b635eaea0096b3a66c0f5a2c2aa337960375171 linuxdeploy-plugin-gtk.sh \
+        | sha256sum -c -
+      chmod +x "$ld" linuxdeploy-plugin-gtk.sh
+      echo "LINUXDEPLOY=$PWD/$ld" >> "$GITHUB_ENV"
+      )
+      # files of artifact `linux-gui-amd64`, rebuilt here by the steps that uploaded it
+      (
+      # Install GTK4 + libadwaita development headers
+      (
+      cd .
+      sudo apt-get update
+      sudo apt-get install --no-install-recommends -y libgtk-4-dev libadwaita-1-dev
+      )
+      # Build the GUIs (glibc, release)
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target x86_64-unknown-linux-gnu -p freemkv-flash-gui -p freemkv-fw-gui --features freemkv-flash-gui/native
+      )
+      )
+      # Restore GUI executable permissions
+      (
+      cd freemkv-firmware
+      chmod +x target/x86_64-unknown-linux-gnu/release/freemkv-*-gui
+      )
+      # files of artifact `freemkv-linux-x86_64`, rebuilt here by the steps that uploaded it
+      (
+      # Install musl tools
+      (
+      cd .
+      sudo apt-get update && sudo apt-get install -y musl-tools
+      )
+      # Install cross
+      (
+      cd .
+      set -euo pipefail
+      curl -fsSLo cross.tar.gz https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz
+      echo 'a486cefa6cb486971b97be321ea9dfc2e90c1979550295314a368f53fab6d588  cross.tar.gz' | sha256sum -c -
+      tar xzf cross.tar.gz cross
+      sudo mv cross /usr/local/bin/
+      var="CROSS_TARGET_$(echo 'x86_64-unknown-linux-musl' | tr '[:lower:]-' '[:upper:]_')_IMAGE"
+      echo "$var=${{ matrix.cross_image }}" >> "$GITHUB_ENV"
+      )
+      # Build the CLIs (release)
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target x86_64-unknown-linux-musl --bin freemkv-flash --bin freemkv-fw
+      )
+      # Build the CLIs (release, cross)
+      (
+      cd freemkv-firmware
+      cross build --release --locked --target x86_64-unknown-linux-musl --bin freemkv-flash --bin freemkv-fw
+      )
+      # Build the website route evaluator
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target x86_64-unknown-linux-musl --bin freemkv-crossflash
+      )
+      # Verify the Linux CLIs are static
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      for b in freemkv-flash freemkv-fw; do
+        bin="target/x86_64-unknown-linux-musl/release/$b"
+        if readelf -d "$bin" | grep -q NEEDED; then
+          readelf -d "$bin"; echo "::error::$bin is not static"; exit 1
+        fi
+      done
+      )
+      # Package
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      target='x86_64-unknown-linux-musl'
+      osname='linux'
+      arch='x86_64'
+      fmt='tar.gz'
+      ext=''
+      # workflow_dispatch from a branch has no version tag; label those runs
+      # so a manual test build still produces sensibly-named archives.
+      if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then ver="${GITHUB_REF_NAME}"; else ver="dev-${GITHUB_SHA::7}"; fi
+
+      sha() { # portable sha256 -> <file>.sha256
+        if [ "${RUNNER_OS}" = "macOS" ]; then shasum -a 256 "$1" > "$1.sha256";
+        else sha256sum "$1" > "$1.sha256"; fi
+      }
+
+      bins="freemkv-flash freemkv-fw"
+      if [ "false" = "true" ]; then bins="$bins freemkv-flash-gui freemkv-fw-gui"; fi
+
+      for bin in $bins; do
+        src="target/$target/release/$bin$ext"
+        if [ ! -f "$src" ]; then
+          echo "::warning::$src not found — skipping"
+          continue
+        fi
+        stable="$bin-$osname-$arch"          # e.g. freemkv-flash-linux-x86_64
+        versioned="$bin-$ver-$osname-$arch"
+        # Like freemkv, every GUI download carries its CLI too: a -gui
+        # archive holds <bin>-gui and <bin>.
+        staged=("$bin$ext")
+        case "$bin" in *-gui) staged+=("${bin%-gui}$ext") ;; esac
+        for f in "${staged[@]}"; do cp "target/$target/release/$f" "$f"; done
+        if [ "$fmt" = "zip" ]; then
+          # Git-bash on the Windows runner ships these; PATH may not, so be explicit.
+          7z a -tzip "$stable.$fmt" "${staged[@]}" >/dev/null
+          cp "$stable.$fmt" "$versioned.$fmt"
+        else
+          tar czf "$stable.$fmt" "${staged[@]}"
+          cp "$stable.$fmt" "$versioned.$fmt"
+        fi
+        sha "$stable.$fmt"
+        sha "$versioned.$fmt"
+        rm -f "${staged[@]}"
+        # The CLIs also ship as bare binaries, freemkv's cli-binaries
+        # naming: freemkv-flash-cli-x86_64-linux, ...-aarch64-macos,
+        # ...-x86_64-windows.exe.
+        case "$bin" in *-gui) ;; *)
+          bare="$bin-cli-$arch-$osname$ext"
+          cp "$src" "$bare"
+          sha "$bare" ;;
+        esac
+      done
+      )
+      )
+      # Validate the desktop entries
+      (
+      cd freemkv-firmware
+      desktop-file-validate packaging/linux/*.desktop
+      )
+      # Build the .deb packages
+      (
+      cd freemkv-firmware
+      packaging/linux/build-debs.sh amd64 musl-cli target/x86_64-unknown-linux-gnu/release linux-package
+      )
+      # Build the AppImages
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      for t in freemkv-flash freemkv-fw; do
+        packaging/linux/build-appimage.sh "$t" "target/x86_64-unknown-linux-gnu/release/$t-gui" \
+          "musl-cli/$t-cli-x86_64-linux" x86_64 linux-package
+      done
+      )
+      # Lint and inspect the packages
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      for deb in linux-package/*.deb; do
+        lintian --fail-on error "$deb"
+        dpkg-deb --info "$deb"; dpkg-deb --contents "$deb"
+      done
+      )
+      # Install and smoke-test the packages
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      want="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+      a=amd64
+      sudo apt-get install -y --no-install-recommends libgl1-mesa-dri \
+        ./linux-package/freemkv-flash-gui-$a.deb ./linux-package/freemkv-fw-gui-$a.deb
+      for t in flash fw; do
+        freemkv-$t --version | tee v.log; grep -Fq "$want" v.log
+        # Static = no ELF interpreter (ldd's wording differs on aarch64 static-pie).
+        if readelf -lW /usr/bin/freemkv-$t | grep -Eq '^\s*INTERP\b'; then
+          echo "::error::freemkv-$t is not static"; exit 1
+        fi
+        test -f /usr/share/applications/org.freemkv.freemkv-$t-gui.desktop
+        rc=0; xvfb-run -a timeout 10 /usr/bin/freemkv-$t-gui || rc=$?
+        [ "$rc" = 124 ] || { echo "::error::freemkv-$t-gui exited early (rc=$rc)"; exit 1; }
+        sudo apt-get install -y --no-install-recommends ./linux-package/freemkv-$t-$a.deb
+        ! dpkg-query -W -f='${Status}\n' freemkv-$t-gui 2>/dev/null | grep -Fxq 'install ok installed' \
+          || { echo "::error::freemkv-$t-gui is still installed alongside freemkv-$t"; exit 1; }
+        test ! -e /usr/bin/freemkv-$t-gui
+        freemkv-$t --version | tee v.log; grep -Fq "$want" v.log
+        sudo apt-get install -y --no-install-recommends ./linux-package/freemkv-$t-gui-$a.deb
+        test -x /usr/bin/freemkv-$t-gui
+      done
+      )
+      # Smoke-test the AppImages
+      (
+      export APPIMAGE_EXTRACT_AND_RUN=1
+      cd freemkv-firmware
+      set -euo pipefail
+      want="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+      for t in freemkv-flash freemkv-fw; do
+        img="linux-package/$t-x86_64-linux.AppImage"
+        # Any argument runs the CLI ...
+        "$img" --version | tee v.log; grep -Fq "$want" v.log
+        # ... and a symlink named after the CLI does too.
+        ln -sf "$PWD/$img" "$RUNNER_TEMP/$t"; "$RUNNER_TEMP/$t" --version | grep -Fq "$want"
+        # No arguments opens the desktop app (124 = timed out = alive).
+        rc=0; xvfb-run -a timeout 10 "$img" || rc=$?
+        [ "$rc" = 124 ] || { echo "::error::$img GUI exited early (rc=$rc)"; exit 1; }
+      done
+      )
+    needs: ["build-x86_64-tar.gz-false-ubuntu-latest-linux-x86_64-unknown", "build-aarch64-tar.gz-ghcr.io-cross-rs-aarch64-unknown-linux", "build-armv7-tar.gz-ghcr.io-cross-rs-armv7-unknown-linux-musl", "linux-gui-build-amd64-ubuntu-24.04-x86_64-unknown-linux-gnu", "linux-gui-build-arm64-ubuntu-24.04-arm-aarch64-unknown-linux"]
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/release.yml:644 (job linux-packages, arch=aarch64 deb=arm64 linuxdeploy_sha256=620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff runner=ubuntu-24.04-arm target=aarch64-unknown-linux-gnu)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  linux-packages-aarch64-arm64-620095110d693282b8ebeb244a95b5e:
+    run: |-
+      set -e
+      # Install build and package tools
+      (
+      cd .
+      set -euo pipefail
+      sudo apt-get update
+      sudo apt-get install -y build-essential pkg-config dpkg-dev lintian xvfb \
+        desktop-file-utils imagemagick libgtk-4-dev libadwaita-1-dev
+      # Pinned + hash-checked like freemkv's appimage.yml: they run in the release build.
+      # The gtk plugin sits beside linuxdeploy, where linuxdeploy looks for plugins.
+      ld=linuxdeploy-aarch64.AppImage
+      curl -fsSLo "$ld" "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/$ld"
+      curl -fsSLo linuxdeploy-plugin-gtk.sh https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/7a3fbc31a9e5075073ff8790f26effbac5f84453/linuxdeploy-plugin-gtk.sh
+      printf '%s  %s\n' \
+        "620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff" "$ld" \
+        b0f4cbc684a0103a9651f0955b635eaea0096b3a66c0f5a2c2aa337960375171 linuxdeploy-plugin-gtk.sh \
+        | sha256sum -c -
+      chmod +x "$ld" linuxdeploy-plugin-gtk.sh
+      echo "LINUXDEPLOY=$PWD/$ld" >> "$GITHUB_ENV"
+      )
+      # files of artifact `linux-gui-arm64`, rebuilt here by the steps that uploaded it
+      (
+      # Install GTK4 + libadwaita development headers
+      (
+      cd .
+      sudo apt-get update
+      sudo apt-get install --no-install-recommends -y libgtk-4-dev libadwaita-1-dev
+      )
+      # Build the GUIs (glibc, release)
+      (
+      cd freemkv-firmware
+      cargo build --release --locked --target aarch64-unknown-linux-gnu -p freemkv-flash-gui -p freemkv-fw-gui --features freemkv-flash-gui/native
+      )
+      )
+      # Restore GUI executable permissions
+      (
+      cd freemkv-firmware
+      chmod +x target/aarch64-unknown-linux-gnu/release/freemkv-*-gui
+      )
+      # files of artifact `freemkv-linux-aarch64`, rebuilt here by the steps that uploaded it
+      (
+      # Install cross
+      (
+      cd .
+      set -euo pipefail
+      curl -fsSLo cross.tar.gz https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz
+      echo 'a486cefa6cb486971b97be321ea9dfc2e90c1979550295314a368f53fab6d588  cross.tar.gz' | sha256sum -c -
+      tar xzf cross.tar.gz cross
+      sudo mv cross /usr/local/bin/
+      var="CROSS_TARGET_$(echo 'aarch64-unknown-linux-musl' | tr '[:lower:]-' '[:upper:]_')_IMAGE"
+      echo "$var=ghcr.io/cross-rs/aarch64-unknown-linux-musl:0.2.5@sha256:702154f52b2d8091671aa2c84d5582d849f949977228c735ff8462f93cc0e1e4" >> "$GITHUB_ENV"
+      )
+      # Build the CLIs (release, cross)
+      (
+      cd freemkv-firmware
+      cross build --release --locked --target aarch64-unknown-linux-musl --bin freemkv-flash --bin freemkv-fw
+      )
+      # Verify the Linux CLIs are static
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      for b in freemkv-flash freemkv-fw; do
+        bin="target/aarch64-unknown-linux-musl/release/$b"
+        if readelf -d "$bin" | grep -q NEEDED; then
+          readelf -d "$bin"; echo "::error::$bin is not static"; exit 1
+        fi
+      done
+      )
+      # Package
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      target='aarch64-unknown-linux-musl'
+      osname='linux'
+      arch='aarch64'
+      fmt='tar.gz'
+      ext=''
+      # workflow_dispatch from a branch has no version tag; label those runs
+      # so a manual test build still produces sensibly-named archives.
+      if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then ver="${GITHUB_REF_NAME}"; else ver="dev-${GITHUB_SHA::7}"; fi
+
+      sha() { # portable sha256 -> <file>.sha256
+        if [ "${RUNNER_OS}" = "macOS" ]; then shasum -a 256 "$1" > "$1.sha256";
+        else sha256sum "$1" > "$1.sha256"; fi
+      }
+
+      bins="freemkv-flash freemkv-fw"
+      if [ "false" = "true" ]; then bins="$bins freemkv-flash-gui freemkv-fw-gui"; fi
+
+      for bin in $bins; do
+        src="target/$target/release/$bin$ext"
+        if [ ! -f "$src" ]; then
+          echo "::warning::$src not found — skipping"
+          continue
+        fi
+        stable="$bin-$osname-$arch"          # e.g. freemkv-flash-linux-x86_64
+        versioned="$bin-$ver-$osname-$arch"
+        # Like freemkv, every GUI download carries its CLI too: a -gui
+        # archive holds <bin>-gui and <bin>.
+        staged=("$bin$ext")
+        case "$bin" in *-gui) staged+=("${bin%-gui}$ext") ;; esac
+        for f in "${staged[@]}"; do cp "target/$target/release/$f" "$f"; done
+        if [ "$fmt" = "zip" ]; then
+          # Git-bash on the Windows runner ships these; PATH may not, so be explicit.
+          7z a -tzip "$stable.$fmt" "${staged[@]}" >/dev/null
+          cp "$stable.$fmt" "$versioned.$fmt"
+        else
+          tar czf "$stable.$fmt" "${staged[@]}"
+          cp "$stable.$fmt" "$versioned.$fmt"
+        fi
+        sha "$stable.$fmt"
+        sha "$versioned.$fmt"
+        rm -f "${staged[@]}"
+        # The CLIs also ship as bare binaries, freemkv's cli-binaries
+        # naming: freemkv-flash-cli-x86_64-linux, ...-aarch64-macos,
+        # ...-x86_64-windows.exe.
+        case "$bin" in *-gui) ;; *)
+          bare="$bin-cli-$arch-$osname$ext"
+          cp "$src" "$bare"
+          sha "$bare" ;;
+        esac
+      done
+      )
+      )
+      # Validate the desktop entries
+      (
+      cd freemkv-firmware
+      desktop-file-validate packaging/linux/*.desktop
+      )
+      # Build the .deb packages
+      (
+      cd freemkv-firmware
+      packaging/linux/build-debs.sh arm64 musl-cli target/aarch64-unknown-linux-gnu/release linux-package
+      )
+      # Build the AppImages
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      for t in freemkv-flash freemkv-fw; do
+        packaging/linux/build-appimage.sh "$t" "target/aarch64-unknown-linux-gnu/release/$t-gui" \
+          "musl-cli/$t-cli-aarch64-linux" aarch64 linux-package
+      done
+      )
+      # Lint and inspect the packages
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      for deb in linux-package/*.deb; do
+        lintian --fail-on error "$deb"
+        dpkg-deb --info "$deb"; dpkg-deb --contents "$deb"
+      done
+      )
+      # Install and smoke-test the packages
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      want="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+      a=arm64
+      sudo apt-get install -y --no-install-recommends libgl1-mesa-dri \
+        ./linux-package/freemkv-flash-gui-$a.deb ./linux-package/freemkv-fw-gui-$a.deb
+      for t in flash fw; do
+        freemkv-$t --version | tee v.log; grep -Fq "$want" v.log
+        # Static = no ELF interpreter (ldd's wording differs on aarch64 static-pie).
+        if readelf -lW /usr/bin/freemkv-$t | grep -Eq '^\s*INTERP\b'; then
+          echo "::error::freemkv-$t is not static"; exit 1
+        fi
+        test -f /usr/share/applications/org.freemkv.freemkv-$t-gui.desktop
+        rc=0; xvfb-run -a timeout 10 /usr/bin/freemkv-$t-gui || rc=$?
+        [ "$rc" = 124 ] || { echo "::error::freemkv-$t-gui exited early (rc=$rc)"; exit 1; }
+        sudo apt-get install -y --no-install-recommends ./linux-package/freemkv-$t-$a.deb
+        ! dpkg-query -W -f='${Status}\n' freemkv-$t-gui 2>/dev/null | grep -Fxq 'install ok installed' \
+          || { echo "::error::freemkv-$t-gui is still installed alongside freemkv-$t"; exit 1; }
+        test ! -e /usr/bin/freemkv-$t-gui
+        freemkv-$t --version | tee v.log; grep -Fq "$want" v.log
+        sudo apt-get install -y --no-install-recommends ./linux-package/freemkv-$t-gui-$a.deb
+        test -x /usr/bin/freemkv-$t-gui
+      done
+      )
+      # Smoke-test the AppImages
+      (
+      export APPIMAGE_EXTRACT_AND_RUN=1
+      cd freemkv-firmware
+      set -euo pipefail
+      want="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+      for t in freemkv-flash freemkv-fw; do
+        img="linux-package/$t-aarch64-linux.AppImage"
+        # Any argument runs the CLI ...
+        "$img" --version | tee v.log; grep -Fq "$want" v.log
+        # ... and a symlink named after the CLI does too.
+        ln -sf "$PWD/$img" "$RUNNER_TEMP/$t"; "$RUNNER_TEMP/$t" --version | grep -Fq "$want"
+        # No arguments opens the desktop app (124 = timed out = alive).
+        rc=0; xvfb-run -a timeout 10 "$img" || rc=$?
+        [ "$rc" = 124 ] || { echo "::error::$img GUI exited early (rc=$rc)"; exit 1; }
+      done
+      )
+    needs: ["build-x86_64-tar.gz-false-ubuntu-latest-linux-x86_64-unknown", "build-aarch64-tar.gz-ghcr.io-cross-rs-aarch64-unknown-linux", "build-armv7-tar.gz-ghcr.io-cross-rs-armv7-unknown-linux-musl", "linux-gui-build-amd64-ubuntu-24.04-x86_64-unknown-linux-gnu", "linux-gui-build-arm64-ubuntu-24.04-arm-aarch64-unknown-linux"]
+    env:
+      CARGO_TERM_COLOR: "always"
+    runs_on:
+      os: "linux"
+      arch: "aarch64"
+  # from .github/workflows/release.yml:783 (job linux-cli-armhf)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  linux-cli-armhf:
+    run: |-
+      set -e
+      # Install package tools
+      (
+      cd .
+      sudo apt-get update && sudo apt-get install -y dpkg-dev lintian qemu-user-static
+      )
+      # files of artifact `freemkv-linux-armv7`, rebuilt here by the steps that uploaded it
+      (
+      # Install cross
+      (
+      cd .
+      set -euo pipefail
+      curl -fsSLo cross.tar.gz https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz
+      echo 'a486cefa6cb486971b97be321ea9dfc2e90c1979550295314a368f53fab6d588  cross.tar.gz' | sha256sum -c -
+      tar xzf cross.tar.gz cross
+      sudo mv cross /usr/local/bin/
+      var="CROSS_TARGET_$(echo 'armv7-unknown-linux-musleabihf' | tr '[:lower:]-' '[:upper:]_')_IMAGE"
+      echo "$var=ghcr.io/cross-rs/armv7-unknown-linux-musleabihf:0.2.5@sha256:b4f481f30ceca34730a5723f717396d762d94f6eddd7e1cf7c7862d1377ff98c" >> "$GITHUB_ENV"
+      )
+      # Build the CLIs (release, cross)
+      (
+      cd freemkv-firmware
+      cross build --release --locked --target armv7-unknown-linux-musleabihf --bin freemkv-flash --bin freemkv-fw
+      )
+      # Verify the Linux CLIs are static
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      for b in freemkv-flash freemkv-fw; do
+        bin="target/armv7-unknown-linux-musleabihf/release/$b"
+        if readelf -d "$bin" | grep -q NEEDED; then
+          readelf -d "$bin"; echo "::error::$bin is not static"; exit 1
+        fi
+      done
+      )
+      # Package
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      target='armv7-unknown-linux-musleabihf'
+      osname='linux'
+      arch='armv7'
+      fmt='tar.gz'
+      ext=''
+      # workflow_dispatch from a branch has no version tag; label those runs
+      # so a manual test build still produces sensibly-named archives.
+      if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then ver="${GITHUB_REF_NAME}"; else ver="dev-${GITHUB_SHA::7}"; fi
+
+      sha() { # portable sha256 -> <file>.sha256
+        if [ "${RUNNER_OS}" = "macOS" ]; then shasum -a 256 "$1" > "$1.sha256";
+        else sha256sum "$1" > "$1.sha256"; fi
+      }
+
+      bins="freemkv-flash freemkv-fw"
+      if [ "false" = "true" ]; then bins="$bins freemkv-flash-gui freemkv-fw-gui"; fi
+
+      for bin in $bins; do
+        src="target/$target/release/$bin$ext"
+        if [ ! -f "$src" ]; then
+          echo "::warning::$src not found — skipping"
+          continue
+        fi
+        stable="$bin-$osname-$arch"          # e.g. freemkv-flash-linux-x86_64
+        versioned="$bin-$ver-$osname-$arch"
+        # Like freemkv, every GUI download carries its CLI too: a -gui
+        # archive holds <bin>-gui and <bin>.
+        staged=("$bin$ext")
+        case "$bin" in *-gui) staged+=("${bin%-gui}$ext") ;; esac
+        for f in "${staged[@]}"; do cp "target/$target/release/$f" "$f"; done
+        if [ "$fmt" = "zip" ]; then
+          # Git-bash on the Windows runner ships these; PATH may not, so be explicit.
+          7z a -tzip "$stable.$fmt" "${staged[@]}" >/dev/null
+          cp "$stable.$fmt" "$versioned.$fmt"
+        else
+          tar czf "$stable.$fmt" "${staged[@]}"
+          cp "$stable.$fmt" "$versioned.$fmt"
+        fi
+        sha "$stable.$fmt"
+        sha "$versioned.$fmt"
+        rm -f "${staged[@]}"
+        # The CLIs also ship as bare binaries, freemkv's cli-binaries
+        # naming: freemkv-flash-cli-x86_64-linux, ...-aarch64-macos,
+        # ...-x86_64-windows.exe.
+        case "$bin" in *-gui) ;; *)
+          bare="$bin-cli-$arch-$osname$ext"
+          cp "$src" "$bare"
+          sha "$bare" ;;
+        esac
+      done
+      )
+      )
+      # Build the .deb packages
+      (
+      cd freemkv-firmware
+      packaging/linux/build-debs.sh armhf musl-cli - linux-package
+      )
+      # Lint, inspect and run under qemu
+      (
+      cd freemkv-firmware
+      set -euo pipefail
+      want="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+      for t in freemkv-flash freemkv-fw; do
+        deb="linux-package/$t-armhf.deb"
+        lintian --fail-on error "$deb"
+        dpkg-deb --info "$deb"; dpkg-deb --contents "$deb"
+        d="$(mktemp -d)"; dpkg-deb -x "$deb" "$d"
+        qemu-arm-static "$d/usr/bin/$t" --version | tee v.log; grep -Fq "$want" v.log
+      done
+      )
+    needs: ["build-x86_64-tar.gz-false-ubuntu-latest-linux-x86_64-unknown", "build-aarch64-tar.gz-ghcr.io-cross-rs-aarch64-unknown-linux", "build-armv7-tar.gz-ghcr.io-cross-rs-armv7-unknown-linux-musl"]
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/release.yml:968 (job update-homebrew-tap)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  update-homebrew-tap:
+    run: |-
+      set -e
+      # Update the tap to this release
+      (
+      export GH_TOKEN="${ORG_DISPATCH_TOKEN}"
+      export VER="${GITHUB_REF_NAME}"
+      export ACTOR="${GITHUB_ACTOR}"
+      export FMKV_REPO="${GITHUB_REPOSITORY}"
+      set -euo pipefail
+      [ -n "${GH_TOKEN:-}" ] || {
+        echo "::warning::ORG_DISPATCH_TOKEN is not set — the Homebrew tap was NOT updated"
+        echo "::warning::brew install will keep serving the previous release until it is"
+        exit 0
+      }
+      git clone --depth 1 \
+        "https://x-access-token:$GH_TOKEN@github.com/freemkv/homebrew-tap.git" tap
+      cd tap
+      ./update.sh "${VER#v}"
+      if git diff --quiet; then
+        echo "tap already at ${VER#v} — nothing to do"
+        exit 0
+      fi
+      git config user.name  "$ACTOR"
+      git config user.email "$ACTOR@users.noreply.github.com"
+      git commit -aqm "freemkv-firmware ${VER#v}"
+      # The app release job pushes to the same branch; rebase and retry if
+      # it landed first.
+      pushed=
+      for attempt in 1 2 3; do
+        echo "tap push attempt $attempt"
+        if git push; then pushed=1; break; fi
+        git pull --rebase -q || true
+      done
+      if [ -z "$pushed" ]; then
+        echo "::warning::homebrew tap push failed after 3 attempts; the tap was NOT updated"
+        exit 0
+      fi
+      echo "tap updated to ${VER#v}" >> "$GITHUB_STEP_SUMMARY"
+      )
+    required: false
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/linux-repos.yml:49 (job packaging-tests)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  # would extend: pack/python (from actions/setup-python at line 53)
+  linux-repos-packaging-tests:
+    run: |-
+      set -e
+      python -m unittest discover -s packaging/rpm -p 'test_*.py' -v
+      python -m unittest discover -s packaging/arch -p 'test_*.py' -v
+    tools:
+      "python": "3.12"
+    needs: ["linux-packages-x86_64-amd64-c20cd71e3a4e3b80c3483cef793cda3f", "linux-packages-aarch64-arm64-620095110d693282b8ebeb244a95b5e", "linux-cli-armhf"]
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/linux-repos.yml:59 (job debs)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  linux-repos-debs:
+    run: |-
+      set -e
+      # files of artifact `arch-package`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      pacman -Syu --noconfirm --needed base-devel python zstd
+      useradd --create-home builder
+      install -d -o builder out
+      chown -R builder debs
+      runuser -u builder -- python3 packaging/arch/deb2pkg.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for p in out/*.pkg.tar.zst; do echo "== $p"; pacman -Qip "$p"; pacman -Qlp "$p"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      for p in out/*.pkg.tar.zst; do
+        gpg --batch --pinentry-mode loopback --local-user "$fpr" --detach-sign --no-armor -o "$p.sig" "$p"
+        gpg --verify "$p.sig" "$p"
+      done
+      # The install test below trusts this key, as a user's pacman would.
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      if [ -f out/freemkv.asc ]; then
+        pacman-key --init
+        pacman-key --add out/freemkv.asc
+        pacman-key --lsign-key "$(gpg --with-colons --show-keys out/freemkv.asc | awk -F: '/^fpr/{print $10; exit}')"
+      fi
+      want=$(pacman -Qip out/freemkv-flash-x86_64.pkg.tar.zst | awk '/^Version/{sub(/-[0-9]+$/, "", $3); print $3}')
+      for t in flash fw; do
+        pacman -U --noconfirm "./out/freemkv-$t-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        pacman -R --noconfirm "freemkv-$t"
+        pacman -U --noconfirm "./out/freemkv-$t-gui-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.pkg.tar.zst; do sha256sum "$f" > "$f.sha256"; done)
+      )
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # files of artifact `rpm-package`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      dnf -y -q install rpm-build rpm-sign zstd python3 gnupg2
+      python3 packaging/rpm/deb2rpm.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for r in out/*.rpm; do echo "== $r"; rpm -qp --info "$r" | sed -n '1,4p'; rpm -qp --requires "$r"; rpm -qpl "$r"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      rpmsign --addsign --define "_gpg_name $fpr" --define "_gpg_path $GNUPGHOME" \
+        --define '_gpg_sign_cmd_extra_args --pinentry-mode loopback' out/*.rpm
+      rpm --import out/freemkv.asc
+      res=$(rpm -K out/*.rpm)
+      echo "$res"
+      if grep -v ' signatures OK$' <<<"$res"; then echo "unsigned or bad signature"; exit 1; fi
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      want=$(rpm -qp --qf '%{VERSION}' out/freemkv-flash-x86_64.rpm)
+      for t in flash fw; do
+        dnf -y -q install "./out/freemkv-$t-x86_64.rpm"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        dnf -y -q install --allowerasing "./out/freemkv-$t-gui-x86_64.rpm"
+        if rpm -q "freemkv-$t"; then echo "freemkv-$t is still installed alongside freemkv-$t-gui"; exit 1; fi
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.rpm; do sha256sum "$f" > "$f.sha256"; done)
+      )
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+    needs: ["linux-packages-x86_64-amd64-c20cd71e3a4e3b80c3483cef793cda3f", "linux-packages-aarch64-arm64-620095110d693282b8ebeb244a95b5e", "linux-cli-armhf", "linux-repos-packaging-tests"]
+    timeout: 10800
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/linux-repos.yml:148 (job rpm)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  linux-repos-rpm:
+    run: |-
+      set -e
+      mci_net="mci-$$"
+      mci_docker_down() {
+        docker network rm "$mci_net" >/dev/null 2>&1 || true
+      }
+      trap mci_docker_down EXIT
+      mci_docker_ready() {
+        for _ in $(seq 1 120); do
+          s=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$1" 2>/dev/null)
+          case "$s" in healthy|running) return 0;; exited|dead|unhealthy) break;; esac
+          sleep 1
+        done
+        echo "service $1 is not ready ($s)" >&2; docker logs "$1" >&2 || true; return 1
+      }
+      docker network create "$mci_net" >/dev/null
+      mci_job="${TMPDIR:-/tmp}/mci-job-$$.sh"
+      cat > "$mci_job" <<'MCI_JOB_SCRIPT_EOF'
+      set -e
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `arch-package`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      pacman -Syu --noconfirm --needed base-devel python zstd
+      useradd --create-home builder
+      install -d -o builder out
+      chown -R builder debs
+      runuser -u builder -- python3 packaging/arch/deb2pkg.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for p in out/*.pkg.tar.zst; do echo "== $p"; pacman -Qip "$p"; pacman -Qlp "$p"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      for p in out/*.pkg.tar.zst; do
+        gpg --batch --pinentry-mode loopback --local-user "$fpr" --detach-sign --no-armor -o "$p.sig" "$p"
+        gpg --verify "$p.sig" "$p"
+      done
+      # The install test below trusts this key, as a user's pacman would.
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      if [ -f out/freemkv.asc ]; then
+        pacman-key --init
+        pacman-key --add out/freemkv.asc
+        pacman-key --lsign-key "$(gpg --with-colons --show-keys out/freemkv.asc | awk -F: '/^fpr/{print $10; exit}')"
+      fi
+      want=$(pacman -Qip out/freemkv-flash-x86_64.pkg.tar.zst | awk '/^Version/{sub(/-[0-9]+$/, "", $3); print $3}')
+      for t in flash fw; do
+        pacman -U --noconfirm "./out/freemkv-$t-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        pacman -R --noconfirm "freemkv-$t"
+        pacman -U --noconfirm "./out/freemkv-$t-gui-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.pkg.tar.zst; do sha256sum "$f" > "$f.sha256"; done)
+      )
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # files of artifact `rpm-package`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      dnf -y -q install rpm-build rpm-sign zstd python3 gnupg2
+      python3 packaging/rpm/deb2rpm.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for r in out/*.rpm; do echo "== $r"; rpm -qp --info "$r" | sed -n '1,4p'; rpm -qp --requires "$r"; rpm -qpl "$r"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      rpmsign --addsign --define "_gpg_name $fpr" --define "_gpg_path $GNUPGHOME" \
+        --define '_gpg_sign_cmd_extra_args --pinentry-mode loopback' out/*.rpm
+      rpm --import out/freemkv.asc
+      res=$(rpm -K out/*.rpm)
+      echo "$res"
+      if grep -v ' signatures OK$' <<<"$res"; then echo "unsigned or bad signature"; exit 1; fi
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      want=$(rpm -qp --qf '%{VERSION}' out/freemkv-flash-x86_64.rpm)
+      for t in flash fw; do
+        dnf -y -q install "./out/freemkv-$t-x86_64.rpm"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        dnf -y -q install --allowerasing "./out/freemkv-$t-gui-x86_64.rpm"
+        if rpm -q "freemkv-$t"; then echo "freemkv-$t is still installed alongside freemkv-$t-gui"; exit 1; fi
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.rpm; do sha256sum "$f" > "$f.sha256"; done)
+      )
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      dnf -y -q install rpm-build rpm-sign zstd python3 gnupg2
+      python3 packaging/rpm/deb2rpm.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for r in out/*.rpm; do echo "== $r"; rpm -qp --info "$r" | sed -n '1,4p'; rpm -qp --requires "$r"; rpm -qpl "$r"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      rpmsign --addsign --define "_gpg_name $fpr" --define "_gpg_path $GNUPGHOME" \
+        --define '_gpg_sign_cmd_extra_args --pinentry-mode loopback' out/*.rpm
+      rpm --import out/freemkv.asc
+      res=$(rpm -K out/*.rpm)
+      echo "$res"
+      if grep -v ' signatures OK$' <<<"$res"; then echo "unsigned or bad signature"; exit 1; fi
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      want=$(rpm -qp --qf '%{VERSION}' out/freemkv-flash-x86_64.rpm)
+      for t in flash fw; do
+        dnf -y -q install "./out/freemkv-$t-x86_64.rpm"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        dnf -y -q install --allowerasing "./out/freemkv-$t-gui-x86_64.rpm"
+        if rpm -q "freemkv-$t"; then echo "freemkv-$t is still installed alongside freemkv-$t-gui"; exit 1; fi
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.rpm; do sha256sum "$f" > "$f.sha256"; done)
+      MCI_JOB_SCRIPT_EOF
+      docker run --rm --network host -v "$PWD":"$PWD" -w "$PWD" -v "$mci_job":/mci-job.sh:ro -e CARGO_TERM_COLOR --entrypoint sh fedora:40 -e /mci-job.sh
+    needs: ["linux-packages-x86_64-amd64-c20cd71e3a4e3b80c3483cef793cda3f", "linux-packages-aarch64-arm64-620095110d693282b8ebeb244a95b5e", "linux-cli-armhf", "linux-repos-debs"]
+    required: false
+    env:
+      CARGO_TERM_COLOR: "always"
+    runs_on:
+      labels: ["tool:docker"]
+  # from .github/workflows/linux-repos.yml:201 (job arch)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  linux-repos-arch:
+    run: |-
+      set -e
+      mci_net="mci-$$"
+      mci_docker_down() {
+        docker network rm "$mci_net" >/dev/null 2>&1 || true
+      }
+      trap mci_docker_down EXIT
+      mci_docker_ready() {
+        for _ in $(seq 1 120); do
+          s=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$1" 2>/dev/null)
+          case "$s" in healthy|running) return 0;; exited|dead|unhealthy) break;; esac
+          sleep 1
+        done
+        echo "service $1 is not ready ($s)" >&2; docker logs "$1" >&2 || true; return 1
+      }
+      docker network create "$mci_net" >/dev/null
+      mci_job="${TMPDIR:-/tmp}/mci-job-$$.sh"
+      cat > "$mci_job" <<'MCI_JOB_SCRIPT_EOF'
+      set -e
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `arch-package`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      pacman -Syu --noconfirm --needed base-devel python zstd
+      useradd --create-home builder
+      install -d -o builder out
+      chown -R builder debs
+      runuser -u builder -- python3 packaging/arch/deb2pkg.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for p in out/*.pkg.tar.zst; do echo "== $p"; pacman -Qip "$p"; pacman -Qlp "$p"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      for p in out/*.pkg.tar.zst; do
+        gpg --batch --pinentry-mode loopback --local-user "$fpr" --detach-sign --no-armor -o "$p.sig" "$p"
+        gpg --verify "$p.sig" "$p"
+      done
+      # The install test below trusts this key, as a user's pacman would.
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      if [ -f out/freemkv.asc ]; then
+        pacman-key --init
+        pacman-key --add out/freemkv.asc
+        pacman-key --lsign-key "$(gpg --with-colons --show-keys out/freemkv.asc | awk -F: '/^fpr/{print $10; exit}')"
+      fi
+      want=$(pacman -Qip out/freemkv-flash-x86_64.pkg.tar.zst | awk '/^Version/{sub(/-[0-9]+$/, "", $3); print $3}')
+      for t in flash fw; do
+        pacman -U --noconfirm "./out/freemkv-$t-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        pacman -R --noconfirm "freemkv-$t"
+        pacman -U --noconfirm "./out/freemkv-$t-gui-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.pkg.tar.zst; do sha256sum "$f" > "$f.sha256"; done)
+      )
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # files of artifact `rpm-package`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      dnf -y -q install rpm-build rpm-sign zstd python3 gnupg2
+      python3 packaging/rpm/deb2rpm.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for r in out/*.rpm; do echo "== $r"; rpm -qp --info "$r" | sed -n '1,4p'; rpm -qp --requires "$r"; rpm -qpl "$r"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      rpmsign --addsign --define "_gpg_name $fpr" --define "_gpg_path $GNUPGHOME" \
+        --define '_gpg_sign_cmd_extra_args --pinentry-mode loopback' out/*.rpm
+      rpm --import out/freemkv.asc
+      res=$(rpm -K out/*.rpm)
+      echo "$res"
+      if grep -v ' signatures OK$' <<<"$res"; then echo "unsigned or bad signature"; exit 1; fi
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      want=$(rpm -qp --qf '%{VERSION}' out/freemkv-flash-x86_64.rpm)
+      for t in flash fw; do
+        dnf -y -q install "./out/freemkv-$t-x86_64.rpm"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        dnf -y -q install --allowerasing "./out/freemkv-$t-gui-x86_64.rpm"
+        if rpm -q "freemkv-$t"; then echo "freemkv-$t is still installed alongside freemkv-$t-gui"; exit 1; fi
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.rpm; do sha256sum "$f" > "$f.sha256"; done)
+      )
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      pacman -Syu --noconfirm --needed base-devel python zstd
+      useradd --create-home builder
+      install -d -o builder out
+      chown -R builder debs
+      runuser -u builder -- python3 packaging/arch/deb2pkg.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for p in out/*.pkg.tar.zst; do echo "== $p"; pacman -Qip "$p"; pacman -Qlp "$p"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      for p in out/*.pkg.tar.zst; do
+        gpg --batch --pinentry-mode loopback --local-user "$fpr" --detach-sign --no-armor -o "$p.sig" "$p"
+        gpg --verify "$p.sig" "$p"
+      done
+      # The install test below trusts this key, as a user's pacman would.
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      if [ -f out/freemkv.asc ]; then
+        pacman-key --init
+        pacman-key --add out/freemkv.asc
+        pacman-key --lsign-key "$(gpg --with-colons --show-keys out/freemkv.asc | awk -F: '/^fpr/{print $10; exit}')"
+      fi
+      want=$(pacman -Qip out/freemkv-flash-x86_64.pkg.tar.zst | awk '/^Version/{sub(/-[0-9]+$/, "", $3); print $3}')
+      for t in flash fw; do
+        pacman -U --noconfirm "./out/freemkv-$t-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        pacman -R --noconfirm "freemkv-$t"
+        pacman -U --noconfirm "./out/freemkv-$t-gui-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.pkg.tar.zst; do sha256sum "$f" > "$f.sha256"; done)
+      MCI_JOB_SCRIPT_EOF
+      docker run --rm --network host -v "$PWD":"$PWD" -w "$PWD" -v "$mci_job":/mci-job.sh:ro -e CARGO_TERM_COLOR --entrypoint sh archlinux:latest -e /mci-job.sh
+    needs: ["linux-packages-x86_64-amd64-c20cd71e3a4e3b80c3483cef793cda3f", "linux-packages-aarch64-arm64-620095110d693282b8ebeb244a95b5e", "linux-cli-armhf", "linux-repos-debs"]
+    required: false
+    env:
+      CARGO_TERM_COLOR: "always"
+    runs_on:
+      labels: ["tool:docker"]
+  # from .github/workflows/linux-repos.yml:261 (job publish)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  linux-repos-publish:
+    run: |-
+      set -e
+      # files of artifact `arch-package`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `arch-package`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      pacman -Syu --noconfirm --needed base-devel python zstd
+      useradd --create-home builder
+      install -d -o builder out
+      chown -R builder debs
+      runuser -u builder -- python3 packaging/arch/deb2pkg.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for p in out/*.pkg.tar.zst; do echo "== $p"; pacman -Qip "$p"; pacman -Qlp "$p"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      for p in out/*.pkg.tar.zst; do
+        gpg --batch --pinentry-mode loopback --local-user "$fpr" --detach-sign --no-armor -o "$p.sig" "$p"
+        gpg --verify "$p.sig" "$p"
+      done
+      # The install test below trusts this key, as a user's pacman would.
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      if [ -f out/freemkv.asc ]; then
+        pacman-key --init
+        pacman-key --add out/freemkv.asc
+        pacman-key --lsign-key "$(gpg --with-colons --show-keys out/freemkv.asc | awk -F: '/^fpr/{print $10; exit}')"
+      fi
+      want=$(pacman -Qip out/freemkv-flash-x86_64.pkg.tar.zst | awk '/^Version/{sub(/-[0-9]+$/, "", $3); print $3}')
+      for t in flash fw; do
+        pacman -U --noconfirm "./out/freemkv-$t-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        pacman -R --noconfirm "freemkv-$t"
+        pacman -U --noconfirm "./out/freemkv-$t-gui-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.pkg.tar.zst; do sha256sum "$f" > "$f.sha256"; done)
+      )
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # files of artifact `rpm-package`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      dnf -y -q install rpm-build rpm-sign zstd python3 gnupg2
+      python3 packaging/rpm/deb2rpm.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for r in out/*.rpm; do echo "== $r"; rpm -qp --info "$r" | sed -n '1,4p'; rpm -qp --requires "$r"; rpm -qpl "$r"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      rpmsign --addsign --define "_gpg_name $fpr" --define "_gpg_path $GNUPGHOME" \
+        --define '_gpg_sign_cmd_extra_args --pinentry-mode loopback' out/*.rpm
+      rpm --import out/freemkv.asc
+      res=$(rpm -K out/*.rpm)
+      echo "$res"
+      if grep -v ' signatures OK$' <<<"$res"; then echo "unsigned or bad signature"; exit 1; fi
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      want=$(rpm -qp --qf '%{VERSION}' out/freemkv-flash-x86_64.rpm)
+      for t in flash fw; do
+        dnf -y -q install "./out/freemkv-$t-x86_64.rpm"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        dnf -y -q install --allowerasing "./out/freemkv-$t-gui-x86_64.rpm"
+        if rpm -q "freemkv-$t"; then echo "freemkv-$t is still installed alongside freemkv-$t-gui"; exit 1; fi
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.rpm; do sha256sum "$f" > "$f.sha256"; done)
+      )
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      pacman -Syu --noconfirm --needed base-devel python zstd
+      useradd --create-home builder
+      install -d -o builder out
+      chown -R builder debs
+      runuser -u builder -- python3 packaging/arch/deb2pkg.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for p in out/*.pkg.tar.zst; do echo "== $p"; pacman -Qip "$p"; pacman -Qlp "$p"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      for p in out/*.pkg.tar.zst; do
+        gpg --batch --pinentry-mode loopback --local-user "$fpr" --detach-sign --no-armor -o "$p.sig" "$p"
+        gpg --verify "$p.sig" "$p"
+      done
+      # The install test below trusts this key, as a user's pacman would.
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      if [ -f out/freemkv.asc ]; then
+        pacman-key --init
+        pacman-key --add out/freemkv.asc
+        pacman-key --lsign-key "$(gpg --with-colons --show-keys out/freemkv.asc | awk -F: '/^fpr/{print $10; exit}')"
+      fi
+      want=$(pacman -Qip out/freemkv-flash-x86_64.pkg.tar.zst | awk '/^Version/{sub(/-[0-9]+$/, "", $3); print $3}')
+      for t in flash fw; do
+        pacman -U --noconfirm "./out/freemkv-$t-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        pacman -R --noconfirm "freemkv-$t"
+        pacman -U --noconfirm "./out/freemkv-$t-gui-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.pkg.tar.zst; do sha256sum "$f" > "$f.sha256"; done)
+      )
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `arch-package`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      pacman -Syu --noconfirm --needed base-devel python zstd
+      useradd --create-home builder
+      install -d -o builder out
+      chown -R builder debs
+      runuser -u builder -- python3 packaging/arch/deb2pkg.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for p in out/*.pkg.tar.zst; do echo "== $p"; pacman -Qip "$p"; pacman -Qlp "$p"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      for p in out/*.pkg.tar.zst; do
+        gpg --batch --pinentry-mode loopback --local-user "$fpr" --detach-sign --no-armor -o "$p.sig" "$p"
+        gpg --verify "$p.sig" "$p"
+      done
+      # The install test below trusts this key, as a user's pacman would.
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      if [ -f out/freemkv.asc ]; then
+        pacman-key --init
+        pacman-key --add out/freemkv.asc
+        pacman-key --lsign-key "$(gpg --with-colons --show-keys out/freemkv.asc | awk -F: '/^fpr/{print $10; exit}')"
+      fi
+      want=$(pacman -Qip out/freemkv-flash-x86_64.pkg.tar.zst | awk '/^Version/{sub(/-[0-9]+$/, "", $3); print $3}')
+      for t in flash fw; do
+        pacman -U --noconfirm "./out/freemkv-$t-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        pacman -R --noconfirm "freemkv-$t"
+        pacman -U --noconfirm "./out/freemkv-$t-gui-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.pkg.tar.zst; do sha256sum "$f" > "$f.sha256"; done)
+      )
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # files of artifact `rpm-package`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      dnf -y -q install rpm-build rpm-sign zstd python3 gnupg2
+      python3 packaging/rpm/deb2rpm.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for r in out/*.rpm; do echo "== $r"; rpm -qp --info "$r" | sed -n '1,4p'; rpm -qp --requires "$r"; rpm -qpl "$r"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      rpmsign --addsign --define "_gpg_name $fpr" --define "_gpg_path $GNUPGHOME" \
+        --define '_gpg_sign_cmd_extra_args --pinentry-mode loopback' out/*.rpm
+      rpm --import out/freemkv.asc
+      res=$(rpm -K out/*.rpm)
+      echo "$res"
+      if grep -v ' signatures OK$' <<<"$res"; then echo "unsigned or bad signature"; exit 1; fi
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      want=$(rpm -qp --qf '%{VERSION}' out/freemkv-flash-x86_64.rpm)
+      for t in flash fw; do
+        dnf -y -q install "./out/freemkv-$t-x86_64.rpm"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        dnf -y -q install --allowerasing "./out/freemkv-$t-gui-x86_64.rpm"
+        if rpm -q "freemkv-$t"; then echo "freemkv-$t is still installed alongside freemkv-$t-gui"; exit 1; fi
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.rpm; do sha256sum "$f" > "$f.sha256"; done)
+      )
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # files of artifact `rpm-package`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `arch-package`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      pacman -Syu --noconfirm --needed base-devel python zstd
+      useradd --create-home builder
+      install -d -o builder out
+      chown -R builder debs
+      runuser -u builder -- python3 packaging/arch/deb2pkg.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for p in out/*.pkg.tar.zst; do echo "== $p"; pacman -Qip "$p"; pacman -Qlp "$p"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      for p in out/*.pkg.tar.zst; do
+        gpg --batch --pinentry-mode loopback --local-user "$fpr" --detach-sign --no-armor -o "$p.sig" "$p"
+        gpg --verify "$p.sig" "$p"
+      done
+      # The install test below trusts this key, as a user's pacman would.
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      if [ -f out/freemkv.asc ]; then
+        pacman-key --init
+        pacman-key --add out/freemkv.asc
+        pacman-key --lsign-key "$(gpg --with-colons --show-keys out/freemkv.asc | awk -F: '/^fpr/{print $10; exit}')"
+      fi
+      want=$(pacman -Qip out/freemkv-flash-x86_64.pkg.tar.zst | awk '/^Version/{sub(/-[0-9]+$/, "", $3); print $3}')
+      for t in flash fw; do
+        pacman -U --noconfirm "./out/freemkv-$t-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        pacman -R --noconfirm "freemkv-$t"
+        pacman -U --noconfirm "./out/freemkv-$t-gui-x86_64.pkg.tar.zst"
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.pkg.tar.zst; do sha256sum "$f" > "$f.sha256"; done)
+      )
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # files of artifact `rpm-package`, rebuilt here by the steps that uploaded it
+      (
+      # files of artifact `debs`, rebuilt here by the steps that uploaded it
+      (
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Pick the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export INPUT_TAG='${{ inputs.tag }}'
+      set -euo pipefail
+      if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; publish=true
+      elif [ -n "$INPUT_TAG" ]; then tag=$INPUT_TAG; publish=true
+      else tag=$(gh release view --json tagName -q .tagName); publish=false; fi
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      echo "release $tag, publish=$publish"
+      )
+      # Wait for the release's .debs
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      export PUBLISH='${{ steps.pick.outputs.publish }}'
+      set -euo pipefail
+      last=
+      for attempt in $(seq 1 340); do
+        debs=$(gh release view "$TAG" --json assets -q '[.assets[].name | select(endswith(".deb"))] | sort | join(" ")' 2>/dev/null || true)
+        if [ -z "$debs" ] && [ "$PUBLISH" != true ]; then
+          echo "::notice::$TAG has no .debs; nothing to convert"; echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        case " $debs " in *" freemkv-flash-gui-amd64.deb "*) case " $debs " in *" freemkv-fw-gui-amd64.deb "*)
+            if [ "$debs" = "$last" ]; then echo "debs: $debs"; echo "found=true" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+        esac ;; esac
+        last=$debs
+        echo "waiting for $TAG .debs ($attempt): ${debs:-none}"
+        sleep 30
+      done
+      echo "the .debs never appeared on $TAG"; exit 1
+      )
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      dnf -y -q install rpm-build rpm-sign zstd python3 gnupg2
+      python3 packaging/rpm/deb2rpm.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for r in out/*.rpm; do echo "== $r"; rpm -qp --info "$r" | sed -n '1,4p'; rpm -qp --requires "$r"; rpm -qpl "$r"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      rpmsign --addsign --define "_gpg_name $fpr" --define "_gpg_path $GNUPGHOME" \
+        --define '_gpg_sign_cmd_extra_args --pinentry-mode loopback' out/*.rpm
+      rpm --import out/freemkv.asc
+      res=$(rpm -K out/*.rpm)
+      echo "$res"
+      if grep -v ' signatures OK$' <<<"$res"; then echo "unsigned or bad signature"; exit 1; fi
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      want=$(rpm -qp --qf '%{VERSION}' out/freemkv-flash-x86_64.rpm)
+      for t in flash fw; do
+        dnf -y -q install "./out/freemkv-$t-x86_64.rpm"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        dnf -y -q install --allowerasing "./out/freemkv-$t-gui-x86_64.rpm"
+        if rpm -q "freemkv-$t"; then echo "freemkv-$t is still installed alongside freemkv-$t-gui"; exit 1; fi
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.rpm; do sha256sum "$f" > "$f.sha256"; done)
+      )
+      # Use this candidate's packages
+      set -euo pipefail
+      mkdir debs
+      # Require every CLI/GUI DEB; never silently test an older release.
+      for t in flash fw; do
+        for arch in amd64 arm64 armhf; do
+          cp "current-package/freemkv-$t-$arch.deb" debs/
+        done
+        for arch in amd64 arm64; do
+          cp "current-package/freemkv-$t-gui-$arch.deb" debs/
+        done
+      done
+      echo "found=true" >> "$GITHUB_OUTPUT"
+      # Download
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ steps.pick.outputs.tag }}'
+      set -euo pipefail
+      gh release download "$TAG" --pattern '*.deb' --pattern '*.deb.sha256' --dir debs
+      cd debs
+      for f in *.deb; do if [ -f "$f.sha256" ]; then sha256sum -c "$f.sha256"; fi; done
+      ls -l
+      )
+      )
+      # Convert
+      set -euo pipefail
+      dnf -y -q install rpm-build rpm-sign zstd python3 gnupg2
+      python3 packaging/rpm/deb2rpm.py --output out --floor gtk4=4.10 --floor libadwaita=1.4 debs/*.deb
+      for r in out/*.rpm; do echo "== $r"; rpm -qp --info "$r" | sed -n '1,4p'; rpm -qp --requires "$r"; rpm -qpl "$r"; done
+      # Sign
+      (
+      export KEY="${APT_SIGNING_KEY}"
+      export PUBLISH='${{ needs.debs.outputs.publish }}'
+      set -euo pipefail
+      if [ -z "$KEY" ]; then
+        [ "$PUBLISH" = true ] && { echo "APT_SIGNING_KEY is required to publish"; exit 1; }
+        echo "::notice::no APT_SIGNING_KEY here; packages left unsigned (test run)"; exit 0
+      fi
+      GNUPGHOME=$(mktemp -d); export GNUPGHOME
+      printf '%s\n' "$KEY" | gpg --batch --import
+      fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+      gpg --armor --export "$fpr" > out/freemkv.asc
+      rpmsign --addsign --define "_gpg_name $fpr" --define "_gpg_path $GNUPGHOME" \
+        --define '_gpg_sign_cmd_extra_args --pinentry-mode loopback' out/*.rpm
+      rpm --import out/freemkv.asc
+      res=$(rpm -K out/*.rpm)
+      echo "$res"
+      if grep -v ' signatures OK$' <<<"$res"; then echo "unsigned or bad signature"; exit 1; fi
+      )
+      # Install and run (x86_64)
+      set -euo pipefail
+      want=$(rpm -qp --qf '%{VERSION}' out/freemkv-flash-x86_64.rpm)
+      for t in flash fw; do
+        dnf -y -q install "./out/freemkv-$t-x86_64.rpm"
+        "freemkv-$t" --version | tee v.log; grep -Fq "$want" v.log
+        dnf -y -q install --allowerasing "./out/freemkv-$t-gui-x86_64.rpm"
+        if rpm -q "freemkv-$t"; then echo "freemkv-$t is still installed alongside freemkv-$t-gui"; exit 1; fi
+        "freemkv-$t" --version
+        test -x "/usr/bin/freemkv-$t-gui"
+        if ldd "/usr/bin/freemkv-$t-gui" | grep -F 'not found'; then exit 1; fi
+      done
+      # Release promotion verifies every payload against its sidecar.
+      (cd out && for f in freemkv-*.rpm; do sha256sum "$f" > "$f.sha256"; done)
+      )
+      # Attach the installed and validated packages to the release
+      (
+      export GH_TOKEN="${GITHUB_TOKEN}"
+      export GH_REPO="${GITHUB_REPOSITORY}"
+      export TAG='${{ needs.debs.outputs.tag }}'
+      set -euo pipefail
+      cd pkgs
+      for f in freemkv-*.rpm freemkv-*.pkg.tar.zst; do sha256sum "$f" > "$f.sha256"; done
+      ls -l
+      gh release upload "$TAG" freemkv-*.rpm freemkv-*.rpm.sha256 \
+        freemkv-*.pkg.tar.zst freemkv-*.pkg.tar.zst.sig freemkv-*.pkg.tar.zst.sha256 --clobber
+      )
+      # Refresh freemkv.org/rpm and /arch
+      (
+      export GH_TOKEN="${ORG_DISPATCH_TOKEN}"
+      gh api repos/freemkv/marketing/dispatches -f event_type=rpm-refresh
+      gh api repos/freemkv/marketing/dispatches -f event_type=arch-refresh
+      ) || true
+    needs: ["linux-packages-x86_64-amd64-c20cd71e3a4e3b80c3483cef793cda3f", "linux-packages-aarch64-arm64-620095110d693282b8ebeb244a95b5e", "linux-cli-armhf", "linux-repos-debs", "linux-repos-rpm", "linux-repos-arch"]
+    required: false
+    env:
+      CARGO_TERM_COLOR: "always"
+  # from .github/workflows/release.yml:1027 (job apt)
+  # would use: changes: [.github/workflows/release.yml, packaging/**, macos/**]
+  apt:
+    run: |-
+      set -e
+      # Refresh the freemkv.org APT, rpm and arch repositories
+      (
+      export GH_TOKEN="${ORG_DISPATCH_TOKEN}"
+      rc=0
+      gh api repos/freemkv/marketing/dispatches -f event_type=apt-refresh || rc=1
+      gh api repos/freemkv/marketing/dispatches -f event_type=rpm-refresh || rc=1
+      gh api repos/freemkv/marketing/dispatches -f event_type=arch-refresh || rc=1
+      exit $rc
+      )
+    required: false
+    env:
+      CARGO_TERM_COLOR: "always"
