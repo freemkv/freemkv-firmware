@@ -67,7 +67,7 @@ jobs:
     # Promotion PRs already have the exact head validated by its branch push.
     # Feature branches and forks still run their full PR checks.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !contains(fromJSON('["dev","qa","main"]'), github.head_ref)
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',resolve-msrv,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     permissions:
       contents: read
       actions: read
@@ -113,7 +113,7 @@ jobs:
   # an in-progress dev/qa branch whose entry isn't written yet is not blocked.
   # Only reads Cargo.toml/CHANGELOG.md.
   changelog:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',changelog,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v7
       - name: Require a CHANGELOG entry for the crate version on main
@@ -139,7 +139,7 @@ jobs:
   # longer matches the manifests fails here instead of at the release tag.
   locked:
     needs: resolve-msrv
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',locked,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -156,7 +156,7 @@ jobs:
   lint:
     if: "!inputs.profile"
     needs: resolve-msrv
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',lint,') && '["self-hosted","linux-arm","dispatch:ram=6G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -199,7 +199,7 @@ jobs:
   test:
     if: "!inputs.profile && needs.resolve-msrv.outputs.code_changed == 'true' && needs.resolve-msrv.outputs.test == 'true' && !inputs.coverage_only"
     needs: resolve-msrv
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',test,') && '["self-hosted","linux-arm","dispatch:ram=6G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -240,16 +240,15 @@ jobs:
   # allow-list, source/ban hygiene) against the committed Cargo.lock + deny.toml.
   # Runs on stable: it resolves and audits the graph, it does not build code.
   deny:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',deny,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v7
         with:
           path: freemkv-firmware
       - uses: dtolnay/rust-toolchain@stable
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check advisories bans licenses sources
-          manifest-path: freemkv-firmware/Cargo.toml
+      - uses: taiki-e/install-action@cargo-deny
+      - run: cargo deny check advisories bans licenses sources
+        working-directory: freemkv-firmware
 
   # ── Coverage (non-required, additive) ───────────────────────────────────────
   #
@@ -265,7 +264,7 @@ jobs:
     # suite on every dev push and on promotion PRs.
     if: github.event_name == 'push' || github.event_name == 'pull_request' || inputs.coverage_only
     needs: resolve-msrv
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',coverage,') && '["self-hosted","linux-arm","dispatch:ram=6G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v7
         with:

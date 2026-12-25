@@ -47,7 +47,7 @@ permissions:
 
 jobs:
   packaging-tests:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',packaging-tests,') && '["self-hosted","linux-arm"]' || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -58,13 +58,16 @@ jobs:
 
   debs:
     needs: packaging-tests
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',debs,') && '["self-hosted","linux-arm"]' || '"ubuntu-24.04"') }}
     timeout-minutes: 180
     outputs:
       tag: ${{ steps.pick.outputs.tag }}
       publish: ${{ steps.pick.outputs.publish }}
       found: ${{ steps.current.outputs.found || steps.wait.outputs.found }}
     steps:
+      - name: Install gh, which GitHub's own machines have
+        if: runner.environment == 'self-hosted'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh && gh --version | head -1
       - uses: actions/download-artifact@v4
         if: inputs.use-build-artifacts
         with:
@@ -261,10 +264,13 @@ jobs:
   publish:
     needs: [debs, rpm, arch]
     if: needs.debs.outputs.publish == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',linux-repos-publish,') && '["self-hosted","linux-arm"]' || '"ubuntu-24.04"') }}
     permissions:
       contents: write
     steps:
+      - name: Install gh, which GitHub's own machines have
+        if: runner.environment == 'self-hosted'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh && gh --version | head -1
       - uses: actions/download-artifact@v8
         with: { pattern: '*-package', path: pkgs, merge-multiple: true }
       - name: Attach the installed and validated packages to the release

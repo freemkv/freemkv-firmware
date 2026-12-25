@@ -51,7 +51,7 @@ jobs:
   # the MSRV read `needs.resolve-msrv.outputs.v` from Cargo.toml's rust-version;
   # clippy (cross-lint) runs on stable instead.
   resolve-msrv:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',resolve-msrv,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     outputs:
       v: ${{ steps.msrv.outputs.v }}
     steps:
@@ -67,7 +67,7 @@ jobs:
   # Cargo.toml + tags.
   rc-tag:
     if: ${{ !inputs.native_only && github.ref == 'refs/heads/qa' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',rc-tag,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     permissions:
       contents: write
     steps:
@@ -163,7 +163,7 @@ jobs:
   # A skipped lint job or coverage-only/manual run cannot qualify the candidate.
   dev-proof:
     if: ${{ !inputs.native_only }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',dev-proof,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     permissions:
       contents: read
       actions: read
@@ -197,7 +197,7 @@ jobs:
     if: ${{ !inputs.native_only }}
     # Corpus QA starts only after dev proof and all release compile/tests pass.
     needs: [resolve-msrv, dev-proof, release-tests]
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',forge-corpus,') && '["self-hosted","linux-arm","dispatch:ram=4G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
     defaults:
       run:
         working-directory: freemkv-firmware
