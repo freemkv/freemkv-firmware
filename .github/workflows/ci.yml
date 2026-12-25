@@ -181,6 +181,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y libgtk-4-dev libadwaita-1-dev
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6; GitHub's own machines have Go
+        if: runner.environment == 'self-hosted'
+        with: { go-version: stable, cache: false }
       - if: needs.resolve-msrv.outputs.code_changed == 'true'
         run: cargo fmt --all --check
         working-directory: freemkv-firmware
